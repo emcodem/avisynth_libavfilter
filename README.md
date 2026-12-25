@@ -4,7 +4,7 @@ Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan 
 that share their frames on the GPU with mvtools. Planned: VapourSynth.
 
 ```
-LoadPlugin("...\avslavfi.dll")            # the FFmpeg DLLs have to be in the same folder
+LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
 
 LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)     # no input
 clip.Lavfi("hqdn3d,unsharp")                             # one input
@@ -85,6 +85,10 @@ frames, or normal ones if the graph ends with `hwdownload,format=...`.
 
 `build.cmd` (Visual Studio Build Tools, headers of the Vulkan SDK) downloads the newest GPL build of FFmpeg master and makes `build\bin`.
 `build.cmd -DFFMPEG_ROOT=<folder>` uses another shared build. For a newer FFmpeg delete `deps` and build again.
+
+The build gives the FFmpeg DLLs names of their own (`avs_avfilter-12.dll`, ...; `tools/private_dlls.cpp`). Otherwise a
+program that has loaded another `avfilter-12.dll` would give the plugin that one. `python tests\dll_clash.py <folder with
+another FFmpeg>` checks this.
 
 `python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs an ffmpeg.exe with AviSynth
 support in PATH, and for the token frames the mvtools plugins in the folder `MVTOOLS_DIR`. `python tests\scrub.py` measures the time per jump.

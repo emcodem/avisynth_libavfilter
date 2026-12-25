@@ -27,10 +27,16 @@ foreach(t lavfi_core avslavfi)
   set_property(TARGET ${t} PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
 endforeach()
 
-# build/bin: the plugin with the FFmpeg DLLs next to it, ready for LoadPlugin
-set_target_properties(avslavfi PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+# build/bin: the plugin with the FFmpeg DLLs next to it, ready for LoadPlugin. The DLLs get names of our own: a host that
+# has loaded its own avfilter-12.dll would otherwise give the plugin that one (tools/private_dlls.cpp).
+add_executable(private_dlls tools/private_dlls.cpp)
+target_compile_features(private_dlls PRIVATE cxx_std_17)
+target_compile_options(private_dlls PRIVATE /W4 /utf-8 /EHsc)
+add_dependencies(avslavfi private_dlls)
+set_target_properties(avslavfi PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  LINK_DEPENDS "${FFMPEG_DLLS}")
 add_custom_command(TARGET avslavfi POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:avslavfi>")
+  COMMAND private_dlls avs_ "$<TARGET_FILE:avslavfi>" ${FFMPEG_DLLS})
 
 if(MSVC)  # debug symbols (a .pdb next to the DLL) for release builds too
   target_compile_options(lavfi_core PRIVATE /Z7)
