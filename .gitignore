@@ -6,3 +6,5 @@ tests/out/
 *.obj
 *.pdb
 __pycache__/
+*.ffindex
+LavfiScope_cache_*
