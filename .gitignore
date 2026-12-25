@@ -1,0 +1,7 @@
+build/
+build-*/
+deps/
+tests/out/
+*.dll
+*.obj
+*.pdb

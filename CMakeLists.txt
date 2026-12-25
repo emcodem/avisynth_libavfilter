@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.24)
+project(avs_lavfi VERSION 0.1.0 LANGUAGES CXX)
+
+include(cmake/FetchFFmpeg.cmake)
+
+add_library(lavfi_core STATIC src/core/engine.cpp src/core/engine.h src/core/lookback.cpp src/core/lookback.h)
+target_include_directories(lavfi_core PUBLIC src)
+target_link_libraries(lavfi_core PUBLIC ffmpeg_libs)
+
+add_library(avslavfi MODULE src/avs/plugin.cpp)
+target_include_directories(avslavfi SYSTEM PRIVATE third_party/avisynth)
+target_compile_definitions(avslavfi PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(avslavfi PRIVATE lavfi_core)
+
+foreach(t lavfi_core avslavfi)
+  target_compile_features(${t} PUBLIC cxx_std_17)
+  target_compile_options(${t} PRIVATE /W4 /utf-8 /EHsc)
+  # static C++ runtime: a host's own old MSVCP140.dll cannot get in the way (see avisynth_mxfsource)
+  set_property(TARGET ${t} PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+endforeach()
+
+# build/bin: the plugin with the FFmpeg DLLs next to it, ready for LoadPlugin
+set_target_properties(avslavfi PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_custom_command(TARGET avslavfi POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:avslavfi>")
