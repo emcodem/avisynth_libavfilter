@@ -1,10 +1,13 @@
 // AviSynth+ adapter: Lavfi(clips..., graph), LavfiSource(graph), LavfiVersion()
+// LavfiVk(clips..., graph), LavfiVkSource(graph): the graph works on Vulkan frames; takes normal frames and the GPU token frames of mvtools,
+// gives token frames
 //
 // The k-th open video output and the k-th open audio output of a graph make the k-th clip. A graph with one output of a
 // type gives it to every clip; without any, the picture / sound of the first input clip passes through.
 #include <avisynth.h>
 
 #include "core/engine.h"
+#include "gpu/vulkan.h"
 
 extern "C" {
 #include <libavutil/buffer.h>
@@ -95,8 +98,31 @@ bool prop_int(const AVSMap* m, const char* key, int64_t& v, IScriptEnvironment* 
 
 const int64_t kTag = 0x4956414C;  // marks our AVFrame::opaque_ref
 
-FramePtr to_ffmpeg(const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n, IScriptEnvironment* env) {
-  const PVideoFrame src = clip->GetFrame(n, env);
+bool is_token(const PVideoFrame& f, const VideoInfo& vi, lavfi::TokenHeader& h) {
+  if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < static_cast<int>(sizeof(h))) return false;
+  std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
+  return h.magic == lavfi::kTokenMagic;
+}
+
+// what an AviSynth frame says besides its pixels
+void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
+  // travels with the frame through the graph: the output frame takes over the other properties of its source
+  if (!(f->opaque_ref = hold(src, reinterpret_cast<const BYTE*>(&kTag), sizeof(kTag)))) throw Error("out of memory");
+
+  const AVSMap* m = env->getFramePropsRO(src);
+  int64_t v = 0;
+  if (prop_int(m, "_Primaries", v, env)) f->color_primaries = static_cast<AVColorPrimaries>(v);
+  if (prop_int(m, "_Transfer", v, env)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
+  int field = 0;  // as _FieldBased: 1 bottom field first, 2 top field first
+  if (prop_int(m, "_FieldBased", v, env))
+    field = static_cast<int>(v);
+  else if (vi.IsParityKnown())
+    field = clip->GetParity(n) ? 2 : 1;
+  if (field) f->flags |= AV_FRAME_FLAG_INTERLACED | (field == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+}
+
+FramePtr wrap(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
+              IScriptEnvironment* env) {
   FramePtr f(av_frame_alloc());
   if (!f) throw Error("out of memory");
   f->format = fmt;
@@ -121,30 +147,28 @@ FramePtr to_ffmpeg(const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, in
                   pl.bottom_up ? -pitch : pitch, src->GetRowSize(pl.id[p]), rows);
     }
   }
-  // travels with the frame through the graph: the output frame takes over the other properties of its source
-  if (!(f->opaque_ref = hold(src, reinterpret_cast<const BYTE*>(&kTag), sizeof(kTag)))) throw Error("out of memory");
-
-  const AVSMap* m = env->getFramePropsRO(src);
-  int64_t v = 0;
-  if (prop_int(m, "_Primaries", v, env)) f->color_primaries = static_cast<AVColorPrimaries>(v);
-  if (prop_int(m, "_Transfer", v, env)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
-  int field = 0;  // as _FieldBased: 1 bottom field first, 2 top field first
-  if (prop_int(m, "_FieldBased", v, env))
-    field = static_cast<int>(v);
-  else if (vi.IsParityKnown())
-    field = clip->GetParity(n) ? 2 : 1;
-  if (field) f->flags |= AV_FRAME_FLAG_INTERLACED | (field == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+  describe(f.get(), src, clip, vi, n, env);
   return f;
 }
 
-PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, IScriptEnvironment* env) {
+FramePtr to_ffmpeg(const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n, IScriptEnvironment* env) {
+  const PVideoFrame src = clip->GetFrame(n, env);
+  lavfi::TokenHeader h;
+  if (is_token(src, vi, h))
+    throw Error("an input clip has GPU token frames: use LavfiVk, or put CudaDownload() in front of Lavfi");
+  return wrap(src, clip, vi, fmt, n, env);
+}
+
+// token: write only this header instead of pixels
+PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const lavfi::TokenHeader* token, IScriptEnvironment* env) {
   const PVideoFrame* origin = nullptr;
   if (f->opaque_ref && f->opaque_ref->data == reinterpret_cast<const uint8_t*>(&kTag))
     origin = static_cast<const PVideoFrame*>(av_buffer_get_opaque(f->opaque_ref));
   PVideoFrame source = origin ? *origin : PVideoFrame();
   PVideoFrame dst = origin ? env->NewVideoFrameP(vi, &source) : env->NewVideoFrame(vi);
   const Planes pl = planes_of(vi);
-  for (int p = 0; p < pl.count; ++p) {
+  if (token) std::memcpy(dst->GetWritePtr(PLANAR_Y), token, sizeof(*token));
+  for (int p = 0; p < pl.count && !token; ++p) {
     BYTE* d = dst->GetWritePtr(pl.id[p]);
     const int pitch = dst->GetPitch(pl.id[p]), rows = dst->GetHeight(pl.id[p]);
     env->BitBlt(pl.bottom_up ? d + static_cast<ptrdiff_t>(pitch) * (rows - 1) : d, pl.bottom_up ? -pitch : pitch,
@@ -192,8 +216,38 @@ constexpr SampleFormat kSampleFormats[] = {
     {SAMPLE_INT8, AV_SAMPLE_FMT_U8},
 };
 
+// The frames of a clip as Vulkan frames; shared by the outputs of a graph.
+class VulkanReader {
+ public:
+  VulkanReader(std::shared_ptr<lavfi::VulkanDevice> dev, AVPixelFormat fmt, int width, int height)
+      : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height),
+        frames(dev_->frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
+  FramePtr read(const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
+    const PVideoFrame src = clip->GetFrame(n, env);
+    lavfi::TokenHeader h;
+    if (!is_token(src, vi, h)) return lavfi::VulkanDevice::upload(frames.get(), wrap(src, clip, vi, fmt_, n, env).get());
+    std::unique_lock<std::mutex> l(m_);
+    if (!exchange_) exchange_ = lavfi::TokenExchange::create(dev_, fmt_, width_, height_);
+    FramePtr f = exchange_->from_token(h, frames.get(), env);
+    l.unlock();
+    describe(f.get(), src, clip, vi, n, env);
+    return f;
+  }
+
+ private:
+  std::shared_ptr<lavfi::VulkanDevice> dev_;
+  AVPixelFormat fmt_;
+  int width_, height_;
+  std::mutex m_;  // for exchange_
+  std::unique_ptr<lavfi::TokenExchange> exchange_;
+
+ public:
+  const std::shared_ptr<AVBufferRef> frames;
+};
+
 // used: false when the graph reads no video; then only the duration counts
-lavfi::VideoInput video_input(const PClip& clip, bool used, IScriptEnvironment* env) {
+lavfi::VideoInput video_input(const PClip& clip, bool used, const std::shared_ptr<lavfi::VulkanDevice>& vulkan,
+                              IScriptEnvironment* env) {
   const VideoInfo vi = clip->GetVideoInfo();
   lavfi::VideoInput in;
   for (const Format& f : kFormats)
@@ -219,6 +273,15 @@ lavfi::VideoInput video_input(const PClip& clip, bool used, IScriptEnvironment* 
     av_reduce(&in.sar.num, &in.sar.den, v, w, INT_MAX);
   if (vi.IsRGB()) in.matrix = AVCOL_SPC_RGB, in.range = AVCOL_RANGE_JPEG;
 
+  if (vulkan && in.format != AV_PIX_FMT_NONE) {
+    auto reader = std::make_shared<VulkanReader>(vulkan, in.format, in.width, in.height);
+    in.format = AV_PIX_FMT_VULKAN;
+    in.hw_frames = reader->frames;
+    in.get = [clip, vi, reader](int64_t n, void* host) {
+      return reader->read(clip, vi, static_cast<int>(n), static_cast<IScriptEnvironment*>(host));
+    };
+    return in;
+  }
   in.get = [clip, vi, fmt = in.format](int64_t n, void* host) {
     return to_ffmpeg(clip, vi, fmt, static_cast<int>(n), static_cast<IScriptEnvironment*>(host));
   };
@@ -253,13 +316,44 @@ lavfi::AudioInput audio_input(const PClip& clip) {
 }
 
 // An output of the graph. Several clips can share one, so it has a lock of its own.
-template <class E>
-struct Stream {
+struct AudioStream {
   std::mutex m;
-  std::unique_ptr<E> engine;
+  std::unique_ptr<lavfi::AudioEngine> engine;
 };
-using VideoStream = Stream<lavfi::VideoEngine>;
-using AudioStream = Stream<lavfi::AudioEngine>;
+struct VideoStream {
+  std::mutex m;
+  std::unique_ptr<lavfi::VideoEngine> engine;
+  // output on the GPU: token frames
+  std::unique_ptr<lavfi::TokenExchange> exchange;
+  unsigned long long producer = 0;
+
+  ~VideoStream() {
+    if (producer) lavfi::MvtoolsGpu::get().producer_unregister(producer);  // no regenerate() runs after this
+  }
+  AVPixelFormat format() const { return exchange ? engine->sw_format() : engine->format(); }
+  void share(std::shared_ptr<lavfi::VulkanDevice> dev) {
+    exchange = lavfi::TokenExchange::create(std::move(dev), engine->sw_format(), engine->width(), engine->height());
+    producer = lavfi::MvtoolsGpu::get().producer_register(regenerate, this);
+  }
+  PVideoFrame get(int n, const VideoInfo& vi, IScriptEnvironment* env) {
+    std::lock_guard<std::mutex> l(m);
+    const AVFrame* f = engine->get(n, env);
+    if (!exchange) return to_avs(f, vi, nullptr, env);
+    const lavfi::TokenHeader h = exchange->to_token(f, producer, n);
+    return to_avs(f, vi, &h, env);
+  }
+  // mvtools dropped the picture of a token and wants it again
+  static int regenerate(void* user, int n, void* env, lavfi::TokenHeader* out) {
+    try {
+      auto* s = static_cast<VideoStream*>(user);
+      std::lock_guard<std::mutex> l(s->m);
+      *out = s->exchange->to_token(s->engine->get(n, env), s->producer, n);
+      return 0;
+    } catch (...) {
+      return -2;
+    }
+  }
+};
 
 class Lavfi : public IClip {
  public:
@@ -274,7 +368,7 @@ class Lavfi : public IClip {
       vi_.height = e.height();
       vi_.pixel_type = 0;
       for (const Format& f : kFormats)
-        if (f.av == e.format()) {
+        if (f.av == video_->format()) {
           vi_.pixel_type = f.avs;
           break;
         }
@@ -296,8 +390,7 @@ class Lavfi : public IClip {
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override {
     if (!video_) return source_->GetFrame(n, env);
     try {
-      std::lock_guard<std::mutex> l(video_->m);
-      return to_avs(video_->engine->get(n, env), vi_, env);
+      return video_->get(n, vi_, env);
     } catch (const Error& e) {
       env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
     }
@@ -327,18 +420,27 @@ class Lavfi : public IClip {
   bool same_frames_ = false;
 };
 
-AVSValue create(const std::vector<PClip>& clips, const char* graph, lavfi::Options opt, IScriptEnvironment* env) {
-  const lavfi::Shape shape = lavfi::shape_of(graph);
+// on_gpu: the graph's video inputs and outputs are Vulkan frames
+AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu, lavfi::Options opt,
+                IScriptEnvironment* env) {
+  std::shared_ptr<lavfi::VulkanDevice> vulkan;
+  if (on_gpu) vulkan = lavfi::VulkanDevice::get();
+  opt.hw_device = [vulkan]() mutable {
+    if (!vulkan) vulkan = lavfi::VulkanDevice::get();
+    return vulkan->ref();
+  };
+  const lavfi::Shape shape = lavfi::shape_of(graph, opt.hw_device);
   const std::vector<AVMediaType>& types = shape.outputs;
   std::vector<lavfi::Clip> inputs;
   for (const PClip& c : clips) {
     const VideoInfo& vi = c->GetVideoInfo();
     lavfi::Clip in;
-    if (vi.HasVideo() && vi.num_frames > 0) in.video = video_input(c, shape.reads_video, env);
+    if (vi.HasVideo() && vi.num_frames > 0) in.video = video_input(c, shape.reads_video, vulkan, env);
     if (vi.HasAudio() && vi.num_audio_samples > 0) in.audio = audio_input(c);
     inputs.push_back(std::move(in));
   }
   std::vector<AVPixelFormat> pixel_formats;
+  if (on_gpu) pixel_formats.push_back(AV_PIX_FMT_VULKAN);
   for (const Format& f : kFormats)
     if (pixel_formats.empty() || pixel_formats.back() != f.av) pixel_formats.push_back(f.av);
   std::vector<AVSampleFormat> sample_formats;
@@ -351,6 +453,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, lavfi::Optio
       video.push_back(std::make_shared<VideoStream>());
       video.back()->engine =
           std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, env);
+      if (video.back()->engine->format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
     }
   if (opt.frames > 0 && !opt.duration.den) {  // for the sound: as long as the picture
     AVRational fps{0, 1};
@@ -398,22 +501,32 @@ lavfi::Options options(const AVSValue& frames, const AVSValue& count, const AVSV
   return o;
 }
 
-AVSValue __cdecl create_filter(AVSValue args, void*, IScriptEnvironment* env) {
+AVSValue __cdecl create_filter(AVSValue args, void* user, IScriptEnvironment* env) {
+  const bool gpu = user != nullptr;
+  const char* name = gpu ? "LavfiVk" : "Lavfi";
   try {
     std::vector<PClip> clips;
     for (int i = 0; i < args[0].ArraySize(); ++i) clips.push_back(args[0][i].AsClip());
-    return create(clips, args[1].AsString(), options(args[2], args[3], args[4], args[5], args[6], args[7]), env);
+    lavfi::Options opt = options(args[2], args[3], args[4], args[5], args[6], args[7]);
+    if (gpu && !args[5].Defined()) opt.cache = 6;  // GPU memory
+    return create(clips, args[1].AsString(), gpu, opt, env);
   } catch (const Error& e) {
-    env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
+    const char* hint = "";
+    if (!gpu && std::strstr(args[1].AsString(), "_vulkan"))
+      hint = "\n(filters on Vulkan frames: use LavfiVk, or put them between hwupload and hwdownload,format=...)";
+    else if (gpu && std::strstr(e.what(), "Impossible to convert"))
+      hint = "\n(FFmpeg does not convert Vulkan frames by itself: do the clips differ in pixel format, _Matrix or "
+             "_ColorRange? Is a filter in the graph that does not work on Vulkan frames?)";
+    env->ThrowError("%s: %s%s", name, env->SaveString(e.what()), hint);
   }
   return AVSValue();  // (not reached)
 }
 
-AVSValue __cdecl create_source(AVSValue args, void*, IScriptEnvironment* env) {
+AVSValue __cdecl create_source(AVSValue args, void* user, IScriptEnvironment* env) {
   try {
-    return create({}, args[0].AsString(), options(args[1], args[2], AVSValue(), args[3], args[4], args[5]), env);
+    return create({}, args[0].AsString(), user != nullptr, options(args[1], args[2], AVSValue(), args[3], args[4], args[5]), env);
   } catch (const Error& e) {
-    env->ThrowError("LavfiSource: %s", env->SaveString(e.what()));
+    env->ThrowError("%s: %s", user ? "LavfiVkSource" : "LavfiSource", env->SaveString(e.what()));
   }
   return AVSValue();  // (not reached)
 }
@@ -431,7 +544,10 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
   AVS_linkage = vectors;
   env->CheckVersion(8);  // frame properties
   env->AddFunction("Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f", create_filter, nullptr);
+  env->AddFunction("LavfiVk", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f", create_filter,
+                   const_cast<char*>("gpu"));
   env->AddFunction("LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f", create_source, nullptr);
+  env->AddFunction("LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f", create_source, const_cast<char*>("gpu"));
   env->AddFunction("LavfiVersion", "", version, nullptr);
   return "FFmpeg filter graphs for AviSynth+";
 }

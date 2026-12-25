@@ -5,6 +5,7 @@
 extern "C" {
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/log.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -76,6 +77,25 @@ AVMediaType type_of(const AVFilterInOut* i, bool input) {
   return avfilter_pad_get_type(input ? i->filter_ctx->input_pads : i->filter_ctx->output_pads, i->pad_idx);
 }
 
+// avfilter_graph_parse2, but the filters get their hardware device before they are initialised
+int parse(AVFilterGraph* graph, const std::string& desc, const std::function<AVBufferRef*()>& hw_device, InOut& ins,
+          InOut& outs) {
+  AVFilterGraphSegment* seg = nullptr;
+  int r = avfilter_graph_segment_parse(graph, desc.c_str(), 0, &seg);
+  if (r >= 0) r = avfilter_graph_segment_create_filters(seg, 0);
+  struct Free {
+    AVFilterGraphSegment*& s;
+    ~Free() { avfilter_graph_segment_free(&s); }
+  } free{seg};
+  if (r >= 0 && hw_device)
+    for (unsigned i = 0; i < graph->nb_filters; ++i)
+      if (graph->filters[i]->filter->flags & AVFILTER_FLAG_HWDEVICE) {
+        graph->filters[i]->hw_device_ctx = av_buffer_ref(hw_device());
+        if (!graph->filters[i]->hw_device_ctx) return AVERROR(ENOMEM);
+      }
+  return r < 0 ? r : avfilter_graph_segment_apply(seg, 0, &ins.p, &outs.p);
+}
+
 // the clip a pad label asks for ("0", "0:v", "1:a:0"); -1: any other label or none
 int label_clip(const char* name, bool video) {
   if (!name || *name < '0' || *name > '9') return -1;
@@ -118,13 +138,13 @@ AVRational to_time(int64_t n, AVRational rate) {
 
 }  // namespace
 
-Shape shape_of(const std::string& graph) {
+Shape shape_of(const std::string& graph, const std::function<AVBufferRef*()>& hw_device) {
   LogCapture log;
   std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g(avfilter_graph_alloc(),
                                                             [](AVFilterGraph* p) { avfilter_graph_free(&p); });
   if (!g) throw Error("out of memory");
   InOut ins, outs;
-  if (const int r = avfilter_graph_parse2(g.get(), graph.c_str(), &ins.p, &outs.p); r < 0)
+  if (const int r = parse(g.get(), graph, hw_device, ins, outs); r < 0)
     log.fail("bad filter graph", r);
   Shape s;
   for (const AVFilterInOut* i = outs.p; i; i = i->next) s.outputs.push_back(type_of(i, false));
@@ -225,7 +245,7 @@ void Engine::open(AVRational start) {
   graph_->execute = SlicePool::execute;
 
   InOut ins, outs;
-  int r = avfilter_graph_parse2(graph_.get(), desc_.c_str(), &ins.p, &outs.p);
+  int r = parse(graph_.get(), desc_, opt_.hw_device, ins, outs);
   if (r < 0) log.fail("bad filter graph", r);
   const AVFilterInOut* out = outs.p;
   for (int i = 0; out && i < output_; ++i) out = out->next;
@@ -322,6 +342,7 @@ void Engine::open(AVRational start) {
       par->color_space = in.matrix;
       par->color_range = in.range;
       par->chroma_location = in.chroma;
+      par->hw_frames_ctx = in.hw_frames.get();  // (a new reference is taken)
     } else {
       const AudioInput& in = *clip.audio;
       par->format = in.format;
@@ -341,7 +362,8 @@ void Engine::open(AVRational start) {
 
   if (start.num > 0)
     for (Pad& p : pads_) {
-      p.next = std::min(to_units(start, pad_rate(p), AV_ROUND_DOWN), pad_length(p));
+      // (a clip that has ended by then still gives its last frame: overlay, blend, ... go on with it)
+      p.next = std::min(to_units(start, pad_rate(p), AV_ROUND_DOWN), std::max<int64_t>(pad_length(p) - 1, 0));
       if (!p.video) p.next -= p.next % kAudioBlock;
       started_late_ |= p.next > 0;
     }
@@ -430,6 +452,9 @@ VideoEngine::VideoEngine(std::string graph, int output, std::vector<Clip> clips,
   opt_.cache = std::max(opt_.cache, 1);
   open();
   format_ = static_cast<AVPixelFormat>(av_buffersink_get_format(sink_));
+  if (format_ == AV_PIX_FMT_VULKAN)
+    if (const AVBufferRef* f = av_buffersink_get_hw_frames_ctx(sink_))
+      sw_format_ = reinterpret_cast<const AVHWFramesContext*>(f->data)->sw_format;
   width_ = av_buffersink_get_w(sink_);
   height_ = av_buffersink_get_h(sink_);
   fps_ = av_buffersink_get_frame_rate(sink_);

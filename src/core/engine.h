@@ -48,6 +48,7 @@ struct VideoInput {
   AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
   AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
   AVChromaLocation chroma = AVCHROMA_LOC_UNSPECIFIED;
+  std::shared_ptr<AVBufferRef> hw_frames;  // format AV_PIX_FMT_VULKAN: the pool of the frames
   int64_t frames = 0;
   // frame n (0 <= n < frames); the engine sets its timestamps and the properties above
   std::function<FramePtr(int64_t n, void* host)> get;
@@ -70,6 +71,8 @@ struct Clip {
 constexpr int64_t kFromStart = -1, kAuto = -2;
 
 struct Options {
+  // the device (AVHWDeviceContext) for filters that want one, asked for when a graph has such filters
+  std::function<AVBufferRef*()> hw_device;
   AVRational duration{0, 0};  // of the output, in seconds; den 0: work it out
   int64_t frames = -1;        // the same in output frames (video)
   bool count = false;         // work it out by running the graph to its end once
@@ -82,7 +85,7 @@ struct Shape {
   std::vector<AVMediaType> outputs;  // the open ones, in order
   bool reads_video = false;
 };
-Shape shape_of(const std::string& graph);
+Shape shape_of(const std::string& graph, const std::function<AVBufferRef*()>& hw_device);
 
 class Engine {
  public:
@@ -142,6 +145,7 @@ class VideoEngine : public Engine {
               const Options& opt, void* host);
 
   AVPixelFormat format() const { return format_; }
+  AVPixelFormat sw_format() const { return sw_format_; }  // of the picture, when format() is AV_PIX_FMT_VULKAN
   int width() const { return width_; }
   int height() const { return height_; }
   AVRational fps() const { return fps_; }
@@ -157,7 +161,7 @@ class VideoEngine : public Engine {
   int64_t index_of(const AVFrame& f) const;  // the number a frame has by its time
 
   std::vector<AVPixelFormat> formats_;
-  AVPixelFormat format_ = AV_PIX_FMT_NONE;
+  AVPixelFormat format_ = AV_PIX_FMT_NONE, sw_format_ = AV_PIX_FMT_NONE;
   int width_ = 0, height_ = 0;
   AVRational fps_{25, 1};
   int64_t frames_ = 0;

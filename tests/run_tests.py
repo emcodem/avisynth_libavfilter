@@ -15,8 +15,8 @@ N = 60
 HOST = "ffmpeg"
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+def run(cmd, env=None):
+    p = subprocess.run(cmd, env={**os.environ, **(env or {})}, capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -24,10 +24,10 @@ def md5s(text):
     return [l.split(",")[-1].strip() for l in text.splitlines() if l and l[0] != "#"]
 
 
-def avs(name, script):
+def avs(name, script, env=None):
     f = OUT / f"{name}.avs"
     f.write_text(f'LoadPlugin("{PLUGIN}")\n{script}\n')
-    rc, out, err = run([HOST, "-v", "error", "-i", str(f), "-map", "0:v", "-f", "framemd5", "-"])
+    rc, out, err = run([HOST, "-v", "error", "-i", str(f), "-map", "0:v", "-f", "framemd5", "-"], env)
     return rc, md5s(out), err
 
 
@@ -250,7 +250,7 @@ def outputs(name):
 def pictures(name, graph, ref_graph, args="", n=None):
     f = OUT / f"{name}.wav"
     run([REF, "-v", "error", "-y", "-f", "lavfi", "-i", f"{SOUND},aformat=sample_fmts=flt", "-c:a", "pcm_f32le", str(f)])
-    rc, out, err = run([REF, "-v", "error", "-i", str(f), "-filter_complex", ref_graph, "-pix_fmt", "yuv420p", "-f", "framemd5", "-"])
+    rc, out, err = run([REF, "-v", "error", "-i", str(f), "-filter_complex", ref_graph, "-an", "-pix_fmt", "yuv420p", "-f", "framemd5", "-"])
     _, got, err2 = avs(name, f'{AV}Lavfi(c, "{graph}"{args})')
     want = md5s(out)
     return None if got and got == want[:len(got)] and 0 <= len(want) - len(got) <= 3 else f"{len(got)}/{len(want)} frames {err}{err2}"
@@ -322,18 +322,26 @@ def table():
     return spatial + re.findall(r'\{"(\w+)", \d', t)
 
 
-def jumps(name, graph, fmt="yuv420p", clips=1, args="", rate=10, full_args=""):
+def jumps(name, graph, fmt="yuv420p", clips=1, args="", rate=10, full_args="", fn="Lavfi"):
     """late starts give what a run from the start gives"""
     s = f"a = {src(fmt)}\nb = {src(fmt, 'mandelbrot').replace('r=25', f'r={rate}')}\n"
     c = "a, b" if clips == 2 else "a, a, b" if clips == 3 else "a"
-    rc, full, err = avs(name + "_full", f'{s}Lavfi({c}, "{graph}", preroll=-1{full_args})')
+    rc, full, err = avs(name + "_full", f'{s}{fn}({c}, "{graph}", preroll=-1{full_args})')
     fpos = [j * (len(full) // N) for j in JUMPS]
     pick = " + ".join(f"c.Trim({j}, {-2 if j + 1 < len(full) else -1})" for j in fpos)
-    rc2, got, err2 = avs(name, f'{s}c = Lavfi({c}, "{graph}", cache=1{args})\n{pick}')
+    rc2, got, err2 = avs(name, f'{s}c = {fn}({c}, "{graph}", cache=1{args})\n{pick}')
     want = [m for j in fpos for m in full[j:j + 2]]
     if not full or got != want:
         bad = [i // 2 for i, (x, y) in enumerate(zip(got, want)) if x != y]
         return f"{len(got)}/{len(want)} frames, jumps {[fpos[i] for i in bad if i < len(fpos)]} {err}{err2}"
+
+
+def short(name, graph, fn="Lavfi"):
+    """jumps behind the end of a shorter second clip"""
+    s = f"a = {src('yuv420p')}\nb = {src('yuv420p', 'mandelbrot', 20)}\n"
+    _, full, err = avs(name + "_full", f'{s}{fn}(a, b, "{graph}", preroll=-1)')
+    _, got, err2 = avs(name, f'{s}c = {fn}(a, b, "{graph}", cache=1)\nc.Trim(50, -3) + c.Trim(21, -3) + c.Trim(5, -3)')
+    return None if len(full) == N and got == full[50:53] + full[21:24] + full[5:8] else f"{len(full)} {got == full} {err}{err2}"
 
 
 AUDIO = {"aformat": "sample_fmts=dblp", "amerge": None, "anull": "", "asplit": "[a][b];[a][b]amix", "dcshift": "0.1",
@@ -341,7 +349,17 @@ AUDIO = {"aformat": "sample_fmts=dblp", "amerge": None, "anull": "", "asplit": "
          "volume": "0.5"}
 
 
+VK_ARGS = {"scale_vulkan": "=200:100", "transpose_vulkan": "=1", "chromaber_vulkan": "=dist_x=2:dist_y=1", "bwdif_vulkan": "=1",
+           "gblur_vulkan": "=3", "v360_vulkan": "=e:flat", "nlmeans_vulkan": "=s=3:p=3:r=5",
+           "overlay_vulkan": "=x=20:y=20", "blend_vulkan": "=all_mode=average"}
+VK_DOWN = ",hwdownload,format=yuv420p"
+
+
 def entry(f):
+    if f in ("hwupload", "hwdownload"):
+        return lambda n: jumps(n, "hwupload" + VK_DOWN)
+    if f.endswith("_vulkan"):
+        return lambda n: jumps(n, f + VK_ARGS.get(f, "") + VK_DOWN, fn="LavfiVk", clips=2 if f in ("overlay_vulkan", "blend_vulkan") else 1)
     if f in AUDIO:
         a = AUDIO[f]
         g = f"[0:a][0:a]{f},pan=stereo|c0=c0|c1=c3" if a is None else f + ("=" if a and a[0] != "[" else "") + a
@@ -367,8 +385,74 @@ CASES.update({
     "late_mixed_rates": lambda n: jumps(n, "hstack", clips=2, args=", frames=60, preroll=2", full_args=", frames=60"),
     "late_inner_rate": lambda n: jumps(n, "[0:v]fps=10[x];[1:v][x]hstack", clips=2, rate=25, args=", preroll=2"),
     "late_tblend_chain": lambda n: jumps(n, "tblend=average,yadif=1"),
+    "late_short_overlay": lambda n: short(n, "overlay=20:20"),
+    "late_short_blend": lambda n: short(n, "blend=average"),
+    "late_short_overlay_vulkan": lambda n: short(n, "overlay_vulkan=x=20:y=20" + VK_DOWN, "LavfiVk"),
+    "late_short_blend_vulkan": lambda n: short(n, "blend_vulkan=all_mode=average" + VK_DOWN, "LavfiVk"),
+    "err_vk_matrix": lambda n: error(n, f"LavfiVk({src('yuv420p')}, {src('yuv420p', 'smptebars')}, \"overlay_vulkan{VK_DOWN}\")", "_ColorRange"),
     "late_chain": lambda n: jumps(n, "yadif=1,tmix=4,scale=200:100,fps=25"),
 })
+
+
+# ---- Vulkan. The token frames need the mvtools plugins (MVTOOLS_DIR).
+MVT = pathlib.Path(os.environ.get("MVTOOLS_DIR", r"C:\dev\mvtools\release\mvtools_gpu_qtgmc_2026-12-24\plugins"))
+MV = f'LoadPlugin("{MVT}\\mvtools2.dll")\nLoadPlugin("{MVT}\\cudafilters.dll")\n'
+
+
+def vk_ref(name, graph, fmt, out, clips=1):
+    cmd = [REF, "-v", "error", "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
+    for p in ("testsrc2", "mandelbrot")[:clips]:
+        cmd += ["-f", "lavfi", "-i", f"{p}=s=320x240:r=25,format={fmt}"]
+    up = "".join(f"[{i}:v]hwupload[u{i}];" for i in range(clips)) + "".join(f"[u{i}]" for i in range(clips))
+    rc, text, err = run(cmd + ["-filter_complex", f"{up}{graph},hwdownload,format={out}", "-frames:v", str(N), "-fps_mode",
+                               "passthrough", "-f", "framemd5", "-"])
+    if rc:
+        raise RuntimeError("reference: " + err)
+    return md5s(text)
+
+
+def vk(name, graph, call, fmt="yuv420p", out=None, clips=1, env=None, pick=None):
+    """call: AviSynth expression with the clips a, b and the graph as {g}"""
+    want = vk_ref(name, graph, fmt, out or fmt, clips)
+    want = pick(want) if pick else want
+    rc, got, err = avs(name, f"{MV}a = {src(fmt)}\nb = {src(fmt, 'mandelbrot')}\n" + call.replace("{g}", graph), env)
+    if got != want or not got:
+        d = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), None)
+        return f"{len(got)} frames, expected {len(want)}; first difference: {d} {err.strip()}"
+
+
+BLUR = "hflip_vulkan,avgblur_vulkan"  # (not gblur_vulkan: FFmpeg itself gives a wrong picture now and then)
+TOK = 'a.CudaUpload().LavfiVk("{g}").CudaDownload()'
+CASES.update({f"vk_fmt_{f}": (lambda f: lambda n: vk(n, "hflip_vulkan", TOK, f))(f) for f in (
+    "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "yuv420p12le", "yuv420p16le", "yuv444p16le", "gray")})
+CASES.update({
+    "vk_normal_in": lambda n: vk(n, BLUR, 'a.LavfiVk("{g}").CudaDownload()'),
+    "vk_normal_out": lambda n: vk(n, BLUR, 'a.CudaUpload().LavfiVk("{g},hwdownload,format=yuv420p")'),
+    "vk_in_lavfi": lambda n: vk(n, BLUR, 'a.Lavfi("hwupload,{g},hwdownload,format=yuv420p")'),
+    "vk_chain": lambda n: vk(n, "hflip_vulkan,avgblur_vulkan,vflip_vulkan",
+                             'a.LavfiVk("hflip_vulkan").LavfiVk("avgblur_vulkan").LavfiVk("vflip_vulkan").CudaDownload()'),
+    "vk_overlay": lambda n: vk(n, "overlay_vulkan=x=40:y=20", 'LavfiVk(a.CudaUpload(), b, "{g}").CudaDownload()', clips=2),
+    "vk_scale": lambda n: vk(n, "scale_vulkan=w=200:h=120", TOK),
+    "vk_scale_odd": lambda n: vk(n, "scale_vulkan=w=202:h=122", TOK),
+    "vk_bwdif": lambda n: vk(n, "bwdif_vulkan=1", 'a.CudaUpload().LavfiVk("{g}").CudaDownload().Trim(0, -60)'),
+    "vk_convert": lambda n: vk(n, "libplacebo=format=yuv444p", TOK, "yuv420p", "yuv444p"),
+    "vk_reverse": lambda n: vk(n, BLUR, TOK + ".Reverse()", pick=lambda w: w[::-1]),
+    # pictures dropped by mvtools and made again, on both sides
+    "vk_evicted": lambda n: vk(n, BLUR, 'v = a.CudaUpload().LavfiVk("{g}")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
+                               env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
+    "vk_source": lambda n: None if (g := avs(n, MV + 'LavfiVkSource("color_vulkan=c=red:s=320x240:r=25,libplacebo=format=yuv420p", frames=9).CudaDownload()'))[1]
+                 and len(g[1]) == 9 and len(set(g[1])) == 1 else g[2],
+    "vk_props": lambda n: prop(n, MV + src("yuv420p") + '.propSet("_Matrix", 1).propSet("mine", 7).CudaUpload()\nLavfiVk("hflip_vulkan").CudaDownload()',
+                               'String(propGetInt("_Matrix")) + String(propGetInt("mine"))', lambda l: set(l) == {"17"}),
+    "err_vk_token_in": lambda n: error(n, MV + src("yuv420p") + '.CudaUpload().Lavfi("hflip")', "CudaDownload()"),
+    "err_vk_hint": lambda n: error(n, src("yuv420p") + '.Lavfi("hflip_vulkan")', "use LavfiVk"),
+    "err_vk_rgb": lambda n: error(n, MV + src("gbrp") + '.LavfiVk("hflip_vulkan")', "cannot hold the format"),
+    "err_vk_no_mvtools": lambda n: error(n, src("yuv420p") + '.LavfiVk("hflip_vulkan")', "mvtools_gpu.dll was not found"),
+    "vk_no_mvtools": lambda n: None if len((g := avs(n, src("yuv420p") + '.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")'))[1]) == N else g[2],
+})
+if not (MVT / "mvtools2.dll").exists():
+    print(f"SKIPPED: the tests of token frames, no mvtools in {MVT}")
+    CASES = {k: v for k, v in CASES.items() if "vk_" not in k or k in ("vk_in_lavfi", "err_vk_hint", "err_vk_no_mvtools", "vk_no_mvtools")}
 
 
 def one(name):

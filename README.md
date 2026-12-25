@@ -1,7 +1,7 @@
 # avslavfi: FFmpeg filter graphs in AviSynth+
 
-Runs any FFmpeg filter chain from an AviSynth+ script. State: video and audio on the CPU. Planned: Vulkan
-frames (shared with the GPU token frames of mvtools), VapourSynth.
+Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
+that share their frames on the GPU with mvtools. Planned: VapourSynth.
 
 ```
 LoadPlugin("...\avslavfi.dll")            # the FFmpeg DLLs have to be in the same folder
@@ -13,12 +13,15 @@ clip.Lavfi("loudnorm=I=-23,aresample=48000")             # sound; the picture pa
 clip.Lavfi("showwaves=s=1280x200:r=25")                  # sound in, picture out
 clip.Lavfi("[0:v]hqdn3d[v];[0:a]volume=0.5[a]")          # both
 r = clip.Lavfi("split[a][b];[a]hflip[c];[b]vflip[d]")    # several outputs: an array, r[0] and r[1]
+
+clip.LavfiVk("bwdif_vulkan=1").CudaDownload()            # Vulkan filters, GPU token frames of mvtools
 ```
 
 | Function | |
 |---|---|
 | `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration)` | |
 | `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration)` | |
+| `LavfiVk(...)`, `LavfiVkSource(...)` | the same arguments; the graph works on Vulkan frames |
 | `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
 
 **Inputs.** `[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
@@ -57,12 +60,33 @@ string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
 unless `aresample=48000` follows it.
 
+## Vulkan
+
+```
+clip.CudaUpload().LavfiVk("bwdif_vulkan=1,avgblur_vulkan").CudaDownload()   # stays on the GPU between the filters
+clip.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")                      # without mvtools
+clip.Lavfi("hwupload,hflip_vulkan,hwdownload,format=yuv420p")               # the same
+```
+
+`LavfiVk` takes normal frames and the GPU token frames of mvtools (`CudaUpload()`, `CudaDeGrain`, ...). It gives token
+frames, or normal ones if the graph ends with `hwdownload,format=...`.
+
+- Token frames need mvtools2.dll or cudafilters.dll loaded in the script, with `mvtools_gpu.dll` of API version 44
+  (another version gives an error). The plugin uses the GPU that mvtools has chosen.
+- They hold Y and planar YUV 4:2:0, 4:2:2, 4:4:4 with 8 to 16 bit. For anything else convert at the end of the graph,
+  e.g. `libplacebo=format=yuv420p` (`scale_vulkan` converts from RGB only).
+- FFmpeg does not convert Vulkan frames by itself: the clips of `overlay_vulkan` and the like need the same format,
+  `_Matrix` and `_ColorRange`.
+- `cache` is 6 frames here. mvtools keeps the token frames in its own cache; what it drops is made again.
+- FFmpeg N-130772: `gblur_vulkan` gives a wrong picture now and then when the GPU is busy, and with gray always, in
+  ffmpeg.exe too. `avgblur_vulkan` does not show this.
+
 ## Build and test
 
-`build.cmd` (Visual Studio Build Tools) downloads the newest GPL build of FFmpeg master and makes `build\bin`.
+`build.cmd` (Visual Studio Build Tools, headers of the Vulkan SDK) downloads the newest GPL build of FFmpeg master and makes `build\bin`.
 `build.cmd -DFFMPEG_ROOT=<folder>` uses another shared build. For a newer FFmpeg delete `deps` and build again.
 
 `python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs an ffmpeg.exe with AviSynth
-support in PATH. `python tests\scrub.py` measures the time per jump.
+support in PATH, and for the token frames the mvtools plugins in the folder `MVTOOLS_DIR`. `python tests\scrub.py` measures the time per jump.
 
 The FFmpeg build is GPL v3: binaries distributed together with it have to follow that license.

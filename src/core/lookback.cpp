@@ -26,6 +26,9 @@ constexpr const char* kSpatial[] = {
     "pixelize", "prewitt", "removegrain", "roberts", "rotate", "sab", "scale", "scharr", "setdar", "setfield",
     "setparams", "setrange", "setsar", "shear", "shuffleplanes", "smartblur", "sobel", "split", "swapuv", "tonemap",
     "transpose", "unsharp", "vflip", "vibrance", "xbr", "zscale",
+    // on Vulkan frames
+    "avgblur_vulkan", "chromaber_vulkan", "flip_vulkan", "gblur_vulkan", "hflip_vulkan", "hwdownload", "hwupload",
+    "nlmeans_vulkan", "scale_vulkan", "transpose_vulkan", "v360_vulkan", "vflip_vulkan",
     // audio: every sample by itself
     "aformat", "amerge", "anull", "asplit", "channelmap", "channelsplit", "dcshift", "join", "pan",
     "volume",
@@ -37,7 +40,8 @@ struct Temporal {
   const char* option;  // plus the value of this integer option
 };
 constexpr Temporal kTemporal[] = {
-    {"yadif", 2, nullptr}, {"bwdif", 2, nullptr}, {"w3fdif", 2, nullptr},  {"tblend", 1, nullptr},
+    {"yadif", 2, nullptr}, {"bwdif", 2, nullptr}, {"bwdif_vulkan", 2, nullptr}, {"overlay_vulkan", 1, nullptr},
+    {"blend_vulkan", 1, nullptr}, {"w3fdif", 2, nullptr},  {"tblend", 1, nullptr},
     {"tmix", 0, "frames"}, {"fps", 2, nullptr},   {"atadenoise", 0, "s"},
     // several inputs: the frame of a slower input that is still shown
     {"overlay", 1, nullptr}, {"blend", 1, nullptr}, {"hstack", 1, nullptr}, {"vstack", 1, nullptr},
@@ -100,8 +104,9 @@ bool rewrites_time(const AVFilterGraph* graph, bool same_rates) {
            "asegment", "ainterleave", "acrossfade", "silenceremove", "rubberband", "areverse", "apad", "adelay"}))
     return true;
   // these give a frame whenever any input has one: uneven times when the rates differ, also inside the graph
-  return has({"hstack", "vstack", "xstack", "mix", "maskedmerge", "streamselect"}) &&
-         (!same_rates || has({"fps", "yadif", "bwdif", "w3fdif", "estdif", "framerate", "minterpolate"}));
+  // blend_vulkan crashes (FFmpeg N-130772) when its second input has no frame yet
+  return has({"blend_vulkan", "hstack", "vstack", "xstack", "mix", "maskedmerge", "streamselect"}) &&
+         (!same_rates || has({"fps", "yadif", "bwdif", "bwdif_vulkan", "w3fdif", "estdif", "framerate", "minterpolate"}));
 }
 
 }  // namespace lavfi

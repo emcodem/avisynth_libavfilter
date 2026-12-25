@@ -3,8 +3,16 @@ project(avs_lavfi VERSION 0.1.0 LANGUAGES CXX)
 
 include(cmake/FetchFFmpeg.cmake)
 
-add_library(lavfi_core STATIC src/core/engine.cpp src/core/engine.h src/core/lookback.cpp src/core/lookback.h)
+# headers only (libavutil/hwcontext_vulkan.h includes them); the functions come from FFmpeg's device
+find_path(VULKAN_INCLUDE_DIR vulkan/vulkan_core.h HINTS "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include")
+if(NOT VULKAN_INCLUDE_DIR)
+  message(FATAL_ERROR "Vulkan headers not found: install the Vulkan SDK or set -DVULKAN_INCLUDE_DIR=<folder>")
+endif()
+
+add_library(lavfi_core STATIC src/core/engine.cpp src/core/engine.h src/core/lookback.cpp src/core/lookback.h
+  src/gpu/mvtools_gpu.cpp src/gpu/mvtools_gpu.h src/gpu/vulkan.cpp src/gpu/vulkan.h)
 target_include_directories(lavfi_core PUBLIC src)
+target_include_directories(lavfi_core SYSTEM PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(lavfi_core PUBLIC ffmpeg_libs)
 
 add_library(avslavfi MODULE src/avs/plugin.cpp)
@@ -23,3 +31,9 @@ endforeach()
 set_target_properties(avslavfi PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_custom_command(TARGET avslavfi POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:avslavfi>")
+
+if(MSVC)  # debug symbols (a .pdb next to the DLL) for release builds too
+  target_compile_options(lavfi_core PRIVATE /Z7)
+  target_compile_options(avslavfi PRIVATE /Z7)
+  target_link_options(avslavfi PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()

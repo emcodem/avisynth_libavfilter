@@ -5,3 +5,4 @@ tests/out/
 *.dll
 *.obj
 *.pdb
+__pycache__/
