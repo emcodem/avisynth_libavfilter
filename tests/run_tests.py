@@ -171,13 +171,128 @@ CASES = {
     "err_option": lambda n: error(n, src("yuv420p") + '.Lavfi("gblur=nonsense=3")', "nonsense"),
     "err_filter": lambda n: error(n, src("yuv420p") + '.Lavfi("nosuchfilter")', "nosuchfilter"),
     "err_length": lambda n: error(n, src("yuv420p") + '.Lavfi("select=1")', "frames=N"),
-    "err_inputs": lambda n: error(n, src("yuv420p") + '.Lavfi("overlay")', "2 open input"),
+    "err_inputs": lambda n: error(n, src("yuv420p") + '.Lavfi("overlay")', "more than there are clips"),
     "err_unused": lambda n: error(n, f'a={src("yuv420p")}\nLavfi(a, a, "hflip")', "does not use clip 1"),
-    "err_outputs": lambda n: error(n, src("yuv420p") + '.Lavfi("split")', "2 open outputs"),
-    "err_audio": lambda n: error(n, src("yuv420p") + '.Lavfi("volume=2")', "audio"),
+    "err_no_audio": lambda n: error(n, src("yuv420p") + '.Lavfi("volume=2")', "clips with audio"),
+    "err_no_audio_label": lambda n: error(n, src("yuv420p") + '.Lavfi("[0:a]volume=2")', "has no audio"),
+    "err_atempo": lambda n: error(n, AV + 'Lavfi(c, "atempo=2")', "atempo"),
     "err_source": lambda n: error(n, 'LavfiSource("testsrc2")', "needs its length"),
     "err_float": lambda n: error(n, src("yuv420p") + '.ConvertBits(32).Lavfi("hflip")', "no counterpart"),
 }
+
+
+# ---- audio. Test sound: 10 s, a sweep on the left, a tone with steps on the right
+SOUND = "aevalsrc=exprs='0.5*sin(300*t*t)|0.4*sin(2000*t)*gt(mod(t\\,1)\\,0.5)':s=48000:c=stereo:d=10"
+AV = (f'a = LavfiSource("{SOUND},aformat=sample_fmts=flt", duration=10)\n'
+      'v = LavfiSource("testsrc2=s=320x240:r=25,format=yuv420p", frames=250)\nc = AudioDub(v, a)\n')
+RATE = 48000
+
+
+def raw(cmd, fmt):
+    p = subprocess.run(cmd + ["-c:a", "pcm_" + fmt, "-f", fmt, "-"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    if p.returncode:
+        raise RuntimeError(p.stderr.decode(errors="replace"))
+    return p.stdout
+
+
+def hear(name, script, fmt="f32le"):
+    f = OUT / f"{name}.avs"
+    f.write_text(f'LoadPlugin("{PLUGIN}")\n{script}\n')
+    return raw([HOST, "-v", "error", "-i", str(f), "-map", "0:a"], fmt)
+
+
+def compare(got, want):
+    if got != want:
+        d = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), min(len(got), len(want)))
+        return f"{len(got)} bytes, expected {len(want)}; first difference at byte {d}"
+    return None if got else "no samples"
+
+
+def ref_audio(name, graph, fmt, inputs=1, src_fmt="flt"):
+    codec = {"flt": "pcm_f32le", "s16": "pcm_s16le", "s32": "pcm_s32le", "u8": "pcm_u8"}[src_fmt]
+    f = OUT / f"{name}.wav"
+    rc, _, err = run([REF, "-v", "error", "-y", "-f", "lavfi", "-i", f"{SOUND},aformat=sample_fmts={src_fmt}", "-c:a", codec, str(f)])
+    if rc:
+        raise RuntimeError(err)
+    return raw([REF, "-v", "error"] + ["-i", str(f)] * inputs + ["-filter_complex", graph], fmt)
+
+
+def sound(name, graph, fmt="f32le", args="", convert="", src_fmt="flt", inputs=1, cut=None):
+    want = ref_audio(name, graph, fmt, inputs, src_fmt)
+    got = hear(name, f'{AV}c = c{convert}\nLavfi({", ".join(["c"] * inputs)}, "{graph}"{args})', fmt)
+    if cut:  # the plugin keeps the clip's length
+        want = want[:cut].ljust(cut, b"\0")
+    return compare(got, want)
+
+
+def sound_jumps(name, graph, args=""):
+    """samples in any order are the ones of a run from the start"""
+    full = hear(name + "_full", f'{AV}Lavfi(c, "{graph}", preroll=-1)')
+    at = (200, 20, 150, 151, 3, 240, 100, 0)
+    got = hear(name, f'{AV}c = Lavfi(c, "{graph}"{args})\n' + " + ".join(f"c.Trim({n}, -2)" for n in at))
+    step = len(full) // 250
+    return compare(got, b"".join(full[n * step:(n + 2) * step] for n in at))
+
+
+def outputs(name):
+    """several outputs: an array of clips, picture and sound paired"""
+    e = f'{AV}r = Lavfi(c, "[0:v]split[v0][v1];[0:a]asplit[a0][a1];[v0]hflip[x];[v1]vflip[y];[a0]volume=0.5[p];[a1]volume=0.25[q]"'
+    e = e.replace('"[0:v]', '"[0:v]') + ")\n"
+    res = []
+    for i, (vf, vol) in enumerate((("hflip", 0.5), ("vflip", 0.25))):
+        _, got, err = avs(f"{name}{i}", f"{e}r[{i}]")
+        _, want, _ = avs(f"{name}{i}w", f'{AV}Lavfi(c, "{vf}")')
+        res.append(None if got and got == want else f"picture {i}: {err}")
+        res.append(compare(hear(f"{name}{i}", f"{e}r[{i}]"), hear(f"{name}{i}w", f'{AV}Lavfi(c, "volume={vol}")')))
+    return "; ".join(r for r in res if r) or None
+
+
+def pictures(name, graph, ref_graph, args="", n=None):
+    f = OUT / f"{name}.wav"
+    run([REF, "-v", "error", "-y", "-f", "lavfi", "-i", f"{SOUND},aformat=sample_fmts=flt", "-c:a", "pcm_f32le", str(f)])
+    rc, out, err = run([REF, "-v", "error", "-i", str(f), "-filter_complex", ref_graph, "-pix_fmt", "yuv420p", "-f", "framemd5", "-"])
+    _, got, err2 = avs(name, f'{AV}Lavfi(c, "{graph}"{args})')
+    want = md5s(out)
+    return None if got and got == want[:len(got)] and 0 <= len(want) - len(got) <= 3 else f"{len(got)}/{len(want)} frames {err}{err2}"
+
+
+CASES.update({
+    "a_volume": lambda n: sound(n, "volume=0.5"),
+    "a_highpass": lambda n: sound(n, "highpass=f=200"),
+    "a_chain": lambda n: sound(n, "equalizer=f=1000:g=6:w=1,acompressor,alimiter"),
+    "a_loudnorm": lambda n: sound(n, "loudnorm=I=-23,aresample=48000", cut=RATE * 80),
+    "a_resample": lambda n: sound(n, "aresample=44100", cut=44100 * 80),
+    "a_pan_mono": lambda n: sound(n, "pan=mono|c0=0.5*c0+0.5*c1"),
+    "a_pan_51": lambda n: sound(n, "pan=5.1|FL=FL|FR=FR|FC=0.5*FL|LFE=0.1*FR|BL=FL|BR=FR"),
+    "a_atempo": lambda n: sound(n, "atempo=2", args=", count=true"),
+    "a_atrim": lambda n: sound(n, "atrim=start=1:end=3", args=", duration=2"),
+    "a_amix": lambda n: sound(n, "[0:a][1:a]amix", inputs=2),
+    "a_same_twice": lambda n: sound(n, "[0:a][0:a]amerge,pan=stereo|c0=c0|c1=c3"),
+    "a_24bit": lambda n: compare(hear(n, f'{AV}c.ConvertAudioTo24bit().Lavfi("anull")', "s32le"),
+                                 hear(n + "w", f"{AV}c.ConvertAudioTo24bit().ConvertAudioTo32bit()", "s32le")),
+    "a_16bit": lambda n: compare(hear(n, f'{AV}c.ConvertAudioTo16bit().Lavfi("channelmap=1|0")', "s16le"),
+                                 hear(n + "w", f"{AV}c.ConvertAudioTo16bit().GetChannel(2, 1)", "s16le")),
+    "a_8bit": lambda n: compare(hear(n, f'{AV}c.ConvertAudioTo8bit().Lavfi("anull")', "u8"),
+                                hear(n + "w", f"{AV}c.ConvertAudioTo8bit()", "u8")),
+    "a_mask": lambda n: prop(n, AV + 'c = Lavfi(c, "pan=5.1|FL=FL|FR=FR|FC=FL|LFE=FR|BL=FL|BR=FR")\nc', 'String(IsChannelMaskKnown()) + String(GetChannelMask())',
+                             lambda l: set(l) == {"true63"}),
+    "a_jump_exact": lambda n: sound_jumps(n, "highpass=f=200"),
+    "a_jump_loudnorm": lambda n: sound_jumps(n, "loudnorm=I=-23,aresample=48000"),
+    "a_jump_late": lambda n: sound_jumps(n, "volume=0.5,pan=stereo|c0=c1|c1=c0"),
+    "a_jump_eval": lambda n: sound_jumps(n, "volume=volume='abs(sin(t))':eval=frame"),
+    "a_jump_resample": lambda n: sound_jumps(n, "aresample=44100,aresample=48000"),
+    "a_video_kept": lambda n: None if avs(n, AV + 'Lavfi(c, "volume=2")')[1] == avs(n + "w", AV + "c")[1] != [] else "picture changed",
+    "a_source": lambda n: compare(hear(n, 'LavfiSource("sine=f=440:r=48000", duration=3)', "s16le"),
+                                  raw([REF, "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3"], "s16le")),
+    "av_showwaves": lambda n: pictures(n, "showwaves=s=320x240:r=25,format=yuv420p", "[0:a]showwaves=s=320x240:r=25,format=yuv420p"),
+    "av_both": lambda n: (lambda s: compare(hear(n, s), hear(n + "w", AV + 'Lavfi(c, "volume=0.5")')) or
+                          (None if avs(n, s)[1] == avs(n + "w", AV + 'Lavfi(c, "hqdn3d")')[1] != [] else "picture"))(
+        AV + 'Lavfi(c, "[0:v]hqdn3d[v];[0:a]volume=0.5[a]")'),
+    "av_outputs": outputs,
+    "av_source": lambda n: (lambda s: None if len(avs(n, s)[1]) == 50 and len(hear(n, s, "s16le")) == 2 * RATE * 2 else "length")(
+        'LavfiSource("testsrc2=s=320x240:r=25[v];sine=r=48000[a]", frames=50)'),
+    "err_frames_audio": lambda n: error(n, 'LavfiSource("sine", frames=50)', "duration=seconds"),
+})
 
 
 # Every filter of the look-back table: far jumps (graphs that start late) against a run that always starts at 0.
@@ -221,7 +336,16 @@ def jumps(name, graph, fmt="yuv420p", clips=1, args="", rate=10, full_args=""):
         return f"{len(got)}/{len(want)} frames, jumps {[fpos[i] for i in bad if i < len(fpos)]} {err}{err2}"
 
 
+AUDIO = {"aformat": "sample_fmts=dblp", "amerge": None, "anull": "", "asplit": "[a][b];[a][b]amix", "dcshift": "0.1",
+         "channelmap": "1|0", "channelsplit": "[a][b];[b][a]join=inputs=2", "join": None, "pan": "stereo|c0=c1|c1=c0",
+         "volume": "0.5"}
+
+
 def entry(f):
+    if f in AUDIO:
+        a = AUDIO[f]
+        g = f"[0:a][0:a]{f},pan=stereo|c0=c0|c1=c3" if a is None else f + ("=" if a and a[0] != "[" else "") + a
+        return lambda n: sound_jumps(n, g)
     a = ARGS.get(f, "")
     fmt, a = a if isinstance(a, tuple) else ("yuv420p", a)
     if f == "maskedmerge":

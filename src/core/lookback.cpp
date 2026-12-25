@@ -26,6 +26,9 @@ constexpr const char* kSpatial[] = {
     "pixelize", "prewitt", "removegrain", "roberts", "rotate", "sab", "scale", "scharr", "setdar", "setfield",
     "setparams", "setrange", "setsar", "shear", "shuffleplanes", "smartblur", "sobel", "split", "swapuv", "tonemap",
     "transpose", "unsharp", "vflip", "vibrance", "xbr", "zscale",
+    // audio: every sample by itself
+    "aformat", "amerge", "anull", "asplit", "channelmap", "channelsplit", "dcshift", "join", "pan",
+    "volume",
 };
 
 struct Temporal {
@@ -69,6 +72,8 @@ int64_t lookback(const AVFilterGraph* graph, const std::string& description) {
     AVFilterContext* f = graph->filters[i];
     const char* name = f->filter->name;
     bool known = !std::strcmp(name, "buffer") || !std::strcmp(name, "buffersink");
+    // (made by the graph itself to change the sample format; a change of the rate needs the samples before)
+    known = known || (!std::strcmp(name, "aresample") && f->inputs[0]->sample_rate == f->outputs[0]->sample_rate);
     for (const char* s : kSpatial) known = known || !std::strcmp(name, s);
     for (const Temporal& t : kTemporal) {
       if (known || std::strcmp(name, t.name)) continue;
@@ -91,7 +96,8 @@ bool rewrites_time(const AVFilterGraph* graph, bool same_rates) {
   };
   if (has({"setpts", "concat", "interleave", "loop", "mpdecimate", "decimate", "pullup", "repeatfields", "segment",
            "select", "shuffleframes", "thumbnail", "tpad", "trim", "reverse", "telecine", "detelecine", "framestep",
-           "tile", "untile", "separatefields", "weave", "doubleweave", "tinterlace", "interlace"}))
+           "tile", "untile", "separatefields", "weave", "doubleweave", "tinterlace", "interlace", "asetpts", "aselect", "atrim", "aloop", "atempo", "asetrate",
+           "asegment", "ainterleave", "acrossfade", "silenceremove", "rubberband", "areverse", "apad", "adelay"}))
     return true;
   // these give a frame whenever any input has one: uneven times when the rates differ, also inside the graph
   return has({"hstack", "vstack", "xstack", "mix", "maskedmerge", "streamselect"}) &&

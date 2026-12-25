@@ -18,6 +18,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 
 namespace lavfi {
 
@@ -69,122 +70,152 @@ class LogCapture {
 struct InOut {
   AVFilterInOut* p = nullptr;
   ~InOut() { avfilter_inout_free(&p); }
-  int size() const {
-    int n = 0;
-    for (AVFilterInOut* i = p; i; i = i->next) ++n;
-    return n;
-  }
 };
 
-// the input a pad label asks for ("0", "0:v", "1:v:0"); -1: any other label or none
-int label_index(const char* name) {
+AVMediaType type_of(const AVFilterInOut* i, bool input) {
+  return avfilter_pad_get_type(input ? i->filter_ctx->input_pads : i->filter_ctx->output_pads, i->pad_idx);
+}
+
+// the clip a pad label asks for ("0", "0:v", "1:a:0"); -1: any other label or none
+int label_clip(const char* name, bool video) {
   if (!name || *name < '0' || *name > '9') return -1;
   char* end = nullptr;
   const long i = std::strtol(name, &end, 10);
-  return !*end || !std::strcmp(end, ":v") || !std::strcmp(end, ":v:0") ? static_cast<int>(i) : -1;
+  const std::string rest = end, type = video ? ":v" : ":a";
+  return rest.empty() || rest == type || rest == type + ":0" ? static_cast<int>(i) : -1;
 }
 
-// Filters after which the number of frames cannot be told from the frame rate. Those marked true only do that when
-// their inputs have different lengths.
+// Filters after which the length cannot be told from the inputs' duration. Those marked true only do that when their
+// inputs have different lengths or rates.
 struct LengthFilter {
   const char* name;
   bool only_if_inputs_differ;
 };
 constexpr LengthFilter kLengthFilters[] = {
-    {"concat", false},  {"interleave", false},    {"loop", false},   {"mpdecimate", false},
-    {"pullup", false},  {"repeatfields", false}, {"segment", false},      {"select", false}, {"shuffleframes", false},
-    {"thumbnail", false}, {"tpad", false},      {"trim", false},          {"xfade", false},  {"xfade_opencl", false},
-    {"xfade_vulkan", false}, {"hstack", true},  {"vstack", true},         {"xstack", true},  {"mix", true},        {"maskedmerge", true},
+    {"concat", false},    {"interleave", false},   {"loop", false},          {"mpdecimate", false},
+    {"pullup", false},    {"repeatfields", false}, {"segment", false},       {"select", false},
+    {"shuffleframes", false}, {"thumbnail", false}, {"tpad", false},         {"trim", false},
+    {"xfade", false},     {"xfade_opencl", false}, {"xfade_vulkan", false},  {"hstack", true},
+    {"vstack", true},     {"xstack", true},        {"mix", true},            {"maskedmerge", true},
     {"streamselect", true},
+    {"acrossfade", false}, {"ainterleave", false}, {"aloop", false},         {"apad", false},
+    {"aselect", false},   {"asegment", false},     {"asetrate", false},      {"atempo", false},
+    {"atrim", false},     {"rubberband", false},   {"silenceremove", false}, {"amix", true},
+    {"amerge", true},     {"join", true},          {"astreamselect", true},
 };
+
+constexpr int kAudioBlock = 1024;  // samples fed at a time; graphs that start late start at a multiple of it
+
+int64_t to_units(AVRational t, AVRational rate, AVRounding r) {
+  return av_rescale_q_rnd(t.num, AVRational{1, t.den}, av_inv_q(rate), r);
+}
+// (the exact fraction can be too big for AVRational: then slightly early)
+AVRational to_time(int64_t n, AVRational rate) {
+  AVRational t;
+  av_reduce(&t.num, &t.den, n * rate.den, rate.num, INT_MAX);
+  return t;
+}
 
 }  // namespace
 
-Engine::Engine(std::string graph, std::vector<VideoInput> inputs, std::vector<AVPixelFormat> out_formats,
-               const Options& opt)
-    : desc_(std::move(graph)), inputs_(std::move(inputs)), formats_(std::move(out_formats)), opt_(opt) {
-  opt_.cache = std::max(opt_.cache, 1);
+Shape shape_of(const std::string& graph) {
+  LogCapture log;
+  std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g(avfilter_graph_alloc(),
+                                                            [](AVFilterGraph* p) { avfilter_graph_free(&p); });
+  if (!g) throw Error("out of memory");
+  InOut ins, outs;
+  if (const int r = avfilter_graph_parse2(g.get(), graph.c_str(), &ins.p, &outs.p); r < 0)
+    log.fail("bad filter graph", r);
+  Shape s;
+  for (const AVFilterInOut* i = outs.p; i; i = i->next) s.outputs.push_back(type_of(i, false));
+  for (const AVFilterInOut* i = ins.p; i; i = i->next) s.reads_video |= type_of(i, true) == AVMEDIA_TYPE_VIDEO;
+  return s;
+}
+
+// ---- Engine
+
+Engine::Engine(std::string graph, int output, std::vector<Clip> clips, const Options& opt)
+    : opt_(opt), desc_(std::move(graph)), output_(output), clips_(std::move(clips)) {
   const int cores = static_cast<int>(std::thread::hardware_concurrency());
   pool_ = std::make_unique<SlicePool>(opt_.threads > 0 ? opt_.threads : std::clamp(cores, 1, 16));
-  open();
-  out_.format = static_cast<AVPixelFormat>(av_buffersink_get_format(sink_));
-  out_.width = av_buffersink_get_w(sink_);
-  out_.height = av_buffersink_get_h(sink_);
-  out_.fps = av_buffersink_get_frame_rate(sink_);
-  if (out_.fps.num <= 0 || out_.fps.den <= 0) out_.fps = inputs_.empty() ? AVRational{25, 1} : inputs_[0].fps;
-
-  if (opt_.frames >= 0) {
-    out_.frames = opt_.frames;
-  } else if (opt_.count) {
-    out_.frames = count_frames();
-  } else {
-    check_length_known();
-    const VideoInput& in = inputs_[0];
-    out_.frames = av_rescale_q_rnd(in.frames, av_inv_q(in.fps), av_inv_q(out_.fps), AV_ROUND_NEAR_INF);
-  }
-  if (out_.frames <= 0) throw Error("the graph gives no frames");
-  find_preroll();
-  if (out_.frames > INT_MAX) throw Error("the output has too many frames");
 }
 
-Engine::~Engine() = default;
-
-void Engine::find_preroll() {
-  // a graph that starts later numbers its frames by their time, so the time has to follow the frame number
-  if (inputs_.empty() || opt_.preroll == kFromStart || rewrites_time(graph_.get(), same_rates())) return;
-  if (opt_.preroll >= 0) {
-    pre_out_ = opt_.preroll;
-  } else if (const int64_t back = lookback(graph_.get(), desc_); back >= 0) {
-    pre_out_ = 0;
-    pre_in_ = back;
-  } else {
-    return;
-  }
-  run_to(0);
-  if (cache_.empty() || cache_.front().frame->pts == AV_NOPTS_VALUE)
-    pre_out_ = -1;
-  else
-    first_index_ = index_of(*cache_.front().frame);
+AVRational Engine::pad_rate(const Pad& p) const {
+  return p.video ? clips_[p.clip].video->fps : AVRational{clips_[p.clip].audio->rate, 1};
 }
-
-int64_t Engine::index_of(const AVFrame& f) const {
-  return av_rescale_q(f.pts, av_buffersink_get_time_base(sink_), av_inv_q(out_.fps));
+int64_t Engine::pad_length(const Pad& p) const {
+  return p.video ? clips_[p.clip].video->frames : clips_[p.clip].audio->samples;
 }
-
 bool Engine::same_rates() const {
-  return std::all_of(inputs_.begin(), inputs_.end(),
-                     [&](const VideoInput& i) { return av_cmp_q(i.fps, inputs_[0].fps) == 0; });
+  return std::all_of(pads_.begin(), pads_.end(), [&](const Pad& p) {
+    return p.video != pads_[0].video || av_cmp_q(pad_rate(p), pad_rate(pads_[0])) == 0;
+  });
 }
 
 void Engine::check_length_known() const {
-  if (inputs_.empty()) throw Error("a graph without inputs needs its length: frames=N, or count=true if it ends by itself");
+  if (pads_.empty())
+    throw Error("an output without inputs needs its length: frames=N, duration=seconds, or count=true if it ends by itself");
   bool differ = !same_rates();
-  for (const VideoInput& i : inputs_)
-    differ |= av_compare_ts(i.frames, av_inv_q(i.fps), inputs_[0].frames, av_inv_q(inputs_[0].fps)) != 0;
+  for (const Pad& p : pads_)  // (audio is seldom cut exactly at a frame: half a frame of difference does not count)
+    differ |= p.video == pads_[0].video
+                  ? pad_length(p) != pad_length(pads_[0])
+                  : std::abs(static_cast<double>(pad_length(p)) / av_q2d(pad_rate(p)) -
+                             static_cast<double>(pad_length(pads_[0])) / av_q2d(pad_rate(pads_[0]))) > 0.02;
   for (unsigned i = 0; i < graph_->nb_filters; ++i)
     for (const LengthFilter& f : kLengthFilters)
       if (!std::strcmp(graph_->filters[i]->filter->name, f.name) && (differ || !f.only_if_inputs_differ))
         throw Error(std::string("the output length is not known in advance with the filter '") + f.name +
                     (f.only_if_inputs_differ ? "' and inputs of different lengths or frame rates" : "'") +
-                    ": give it with frames=N, or use count=true to run the graph once to its end");
+                    ": give it with frames=N or duration=seconds, or use count=true to run the graph once to its end");
 }
 
-void Engine::open(int64_t wanted) {
+int64_t Engine::length(AVRational rate, void* host) {
+  int64_t n = 0;
+  if (opt_.duration.den > 0) {
+    n = to_units(opt_.duration, rate, AV_ROUND_NEAR_INF);
+  } else if (opt_.count) {
+    while (const FramePtr f = pull(host)) {
+      n += units(*f);
+      if (static_cast<double>(n) / av_q2d(rate) > 100 * 3600.0)
+        throw Error("count=true: the graph does not seem to end, give the length with frames=N or duration=seconds");
+    }
+    open();
+  } else {
+    check_length_known();
+    const Pad* first = &pads_[0];  // of the first clip that is used; its picture rather than its sound
+    for (const Pad& p : pads_)
+      if (p.clip < first->clip || (p.clip == first->clip && p.video && !first->video)) first = &p;
+    n = av_rescale_q_rnd(pad_length(*first), av_inv_q(pad_rate(*first)), av_inv_q(rate), AV_ROUND_NEAR_INF);
+  }
+  if (n <= 0) throw Error("the graph gives no output");
+  return n;
+}
+
+void Engine::find_preroll() {
+  // a graph that starts later numbers its output by its time, so the time has to follow the number
+  if (pads_.empty() || opt_.preroll == kFromStart || rewrites_time(graph_.get(), same_rates())) return;
+  AVRational rate{0, 1};  // of the frames that are counted: the slowest video input
+  for (const Pad& p : pads_)
+    if (p.video && (!rate.num || av_cmp_q(pad_rate(p), rate) < 0)) rate = pad_rate(p);
+  if (!rate.num) rate = clips_[pads_[0].clip].video ? clips_[pads_[0].clip].video->fps : AVRational{25, 1};
+  const int64_t back = opt_.preroll >= 0 ? opt_.preroll : lookback(graph_.get(), desc_);
+  if (back < 0) return;
+  late_start_ = true;
+  back_ = to_time(back, rate);
+}
+
+AVRational Engine::start_for(int64_t wanted, AVRational rate) const {
+  if (!late_start_) return {0, 1};
+  const AVRational t = av_sub_q(to_time(std::max<int64_t>(wanted, 0), rate), back_);
+  return t.num > 0 ? t : AVRational{0, 1};
+}
+
+void Engine::open(AVRational start) {
   graph_.reset();
   pads_.clear();
   sink_ = nullptr;
-  cache_.clear();
   ended_ = false;
-  next_out_ = 0;
-
-  std::vector<int64_t> start(inputs_.size(), 0);
-  if (pre_out_ >= 0 && wanted > pre_out_)
-    for (size_t i = 0; i < inputs_.size(); ++i) {
-      const VideoInput& in = inputs_[i];
-      const int64_t at = av_rescale_q_rnd(wanted - pre_out_, av_inv_q(out_.fps), av_inv_q(in.fps), AV_ROUND_DOWN);
-      start[i] = std::clamp<int64_t>(at - pre_in_, 0, in.frames);
-    }
-  index_from_pts_ = std::any_of(start.begin(), start.end(), [](int64_t s) { return s > 0; });
+  started_late_ = false;
 
   LogCapture log;
   graph_.reset(avfilter_graph_alloc());
@@ -196,69 +227,127 @@ void Engine::open(int64_t wanted) {
   InOut ins, outs;
   int r = avfilter_graph_parse2(graph_.get(), desc_.c_str(), &ins.p, &outs.p);
   if (r < 0) log.fail("bad filter graph", r);
-  if (outs.size() != 1)
-    throw Error("the graph has " + std::to_string(outs.size()) + " open outputs, only one is supported so far");
-  if (avfilter_pad_get_type(outs.p->filter_ctx->output_pads, outs.p->pad_idx) != AVMEDIA_TYPE_VIDEO)
-    throw Error("audio outputs are not supported yet");
+  const AVFilterInOut* out = outs.p;
+  for (int i = 0; out && i < output_; ++i) out = out->next;
+  if (!out) throw Error("the graph has no open output");
 
-  // which clip each open input reads: by its label, else the clips no label names, in order
+  // which clip each open input reads: by its label, else the clips no label names, in order (video and audio by
+  // themselves)
   std::vector<int> want;
-  std::vector<bool> used(inputs_.size());
-  for (AVFilterInOut* i = ins.p; i; i = i->next) {
-    if (avfilter_pad_get_type(i->filter_ctx->input_pads, i->pad_idx) != AVMEDIA_TYPE_VIDEO)
-      throw Error("audio inputs are not supported yet");
-    const int k = label_index(i->name);
-    if (k >= static_cast<int>(inputs_.size()))
-      throw Error("the graph reads input [" + std::string(i->name) + "], but only " + std::to_string(inputs_.size()) +
+  std::vector<bool> used[2] = {std::vector<bool>(clips_.size()), std::vector<bool>(clips_.size())};
+  const auto has = [&](size_t clip, bool video) { return video ? !!clips_[clip].video : !!clips_[clip].audio; };
+  const auto kind = [](bool video) { return std::string(video ? "video" : "audio"); };
+  for (const AVFilterInOut* i = ins.p; i; i = i->next) {
+    const bool video = type_of(i, true) == AVMEDIA_TYPE_VIDEO;
+    const int k = label_clip(i->name, video);
+    if (k >= static_cast<int>(clips_.size()))
+      throw Error("the graph reads input [" + std::string(i->name) + "], but only " + std::to_string(clips_.size()) +
                   " clip(s) were given");
-    if (k >= 0) used[k] = true;
+    if (k >= 0 && !has(k, video)) throw Error("clip " + std::to_string(k) + " (counted from 0) has no " + kind(video));
+    if (k >= 0) used[video][k] = true;
     want.push_back(k);
   }
-  for (int& k : want) {
-    if (k >= 0) continue;
-    const auto free = std::find(used.begin(), used.end(), false);
-    if (free == used.end())
-      throw Error("the graph has " + std::to_string(want.size()) + " open input(s), but only " +
-                  std::to_string(inputs_.size()) + " clip(s) were given");
-    k = static_cast<int>(free - used.begin());
-    *free = true;
-  }
-  if (const auto free = std::find(used.begin(), used.end(), false); free != used.end())
-    throw Error("the graph does not use clip " + std::to_string(free - used.begin()) + " (counted from 0)");
-
   size_t at = 0;
-  for (AVFilterInOut* i = ins.p; i; i = i->next, ++at) {
-    const VideoInput& in = inputs_[want[at]];
-    AVFilterContext* src = avfilter_graph_alloc_filter(graph_.get(), avfilter_get_by_name("buffer"),
-                                                       ("in" + std::to_string(at)).c_str());
+  for (const AVFilterInOut* i = ins.p; i; i = i->next, ++at) {
+    if (want[at] >= 0) continue;
+    const bool video = type_of(i, true) == AVMEDIA_TYPE_VIDEO;
+    size_t k = 0;
+    while (k < clips_.size() && (used[video][k] || !has(k, video))) ++k;
+    if (k == clips_.size()) {
+      int open = 0;
+      for (const AVFilterInOut* j = ins.p; j; j = j->next) open += (type_of(j, true) == AVMEDIA_TYPE_VIDEO) == video;
+      throw Error("the graph has " + std::to_string(open) + " open input(s) for " + kind(video) +
+                  ", more than there are clips with " + kind(video));
+    }
+    want[at] = static_cast<int>(k);
+    used[video][k] = true;
+  }
+  for (size_t k = 0; k < clips_.size(); ++k)
+    if (!used[0][k] && !used[1][k])
+      throw Error("the graph does not use clip " + std::to_string(k) + " (counted from 0)");
+
+  // only the filters this output depends on; the others' ends are closed
+  std::set<AVFilterContext*> needed;
+  std::vector<AVFilterContext*> todo{out->filter_ctx};
+  while (!todo.empty()) {
+    AVFilterContext* f = todo.back();
+    todo.pop_back();
+    if (!needed.insert(f).second) continue;
+    for (unsigned i = 0; i < f->nb_inputs; ++i)
+      if (f->inputs[i]) todo.push_back(f->inputs[i]->src);
+  }
+  std::vector<AVFilterContext*> drop;
+  for (unsigned i = 0; i < graph_->nb_filters; ++i)
+    if (!needed.count(graph_->filters[i])) drop.push_back(graph_->filters[i]);
+  for (AVFilterContext* f : drop) avfilter_free(f);
+
+  sink_ = avfilter_graph_alloc_filter(
+      graph_.get(),
+      avfilter_get_by_name(type_of(out, false) == AVMEDIA_TYPE_VIDEO ? "buffersink" : "abuffersink"), "out");
+  if (!sink_) throw Error("out of memory");
+  set_sink_formats(sink_);
+  if ((r = avfilter_init_dict(sink_, nullptr)) < 0 ||
+      (r = avfilter_link(out->filter_ctx, out->pad_idx, sink_, 0)) < 0)
+    log.fail("output", r);
+  for (AVFilterContext* f : needed)
+    for (unsigned i = 0; i < f->nb_outputs; ++i) {
+      if (f->outputs[i]) continue;
+      const bool video = avfilter_pad_get_type(f->output_pads, i) == AVMEDIA_TYPE_VIDEO;
+      AVFilterContext* null = nullptr;
+      if ((r = avfilter_graph_create_filter(&null, avfilter_get_by_name(video ? "nullsink" : "anullsink"), nullptr,
+                                            nullptr, nullptr, graph_.get())) < 0 ||
+          (r = avfilter_link(f, i, null, 0)) < 0)
+        log.fail("output", r);
+    }
+
+  at = 0;
+  for (const AVFilterInOut* i = ins.p; i; i = i->next, ++at) {
+    if (!needed.count(i->filter_ctx)) continue;
+    const bool video = type_of(i, true) == AVMEDIA_TYPE_VIDEO;
+    const Clip& clip = clips_[want[at]];
+    AVFilterContext* src = avfilter_graph_alloc_filter(
+        graph_.get(), avfilter_get_by_name(video ? "buffer" : "abuffer"), ("in" + std::to_string(at)).c_str());
     std::unique_ptr<AVBufferSrcParameters, void (*)(void*)> par(av_buffersrc_parameters_alloc(), av_free);
     if (!src || !par) throw Error("out of memory");
-    par->format = in.format;
-    par->time_base = av_inv_q(in.fps);
-    par->frame_rate = in.fps;
-    par->width = in.width;
-    par->height = in.height;
-    par->sample_aspect_ratio = in.sar;
-    par->color_space = in.matrix;
-    par->color_range = in.range;
-    par->chroma_location = in.chroma;
+    if (video) {
+      const VideoInput& in = *clip.video;
+      if (in.format == AV_PIX_FMT_NONE)
+        throw Error("FFmpeg has no counterpart of a clip's pixel format (e.g. float YUV): convert it first");
+      par->format = in.format;
+      par->time_base = av_inv_q(in.fps);
+      par->frame_rate = in.fps;
+      par->width = in.width;
+      par->height = in.height;
+      par->sample_aspect_ratio = in.sar;
+      par->color_space = in.matrix;
+      par->color_range = in.range;
+      par->chroma_location = in.chroma;
+    } else {
+      const AudioInput& in = *clip.audio;
+      par->format = in.format;
+      par->time_base = {1, in.rate};
+      par->sample_rate = in.rate;
+      if (in.mask)
+        av_channel_layout_from_mask(&par->ch_layout, in.mask);
+      else
+        av_channel_layout_default(&par->ch_layout, in.channels);
+    }
     if ((r = av_buffersrc_parameters_set(src, par.get())) < 0 || (r = avfilter_init_dict(src, nullptr)) < 0 ||
         (r = avfilter_link(src, 0, i->filter_ctx, i->pad_idx)) < 0)
       log.fail("input " + std::to_string(at), r);
-    pads_.push_back({static_cast<size_t>(want[at]), src, start[want[at]], false});
+    pads_.push_back({static_cast<size_t>(want[at]), video, src, 0, false});
   }
-
-  sink_ = avfilter_graph_alloc_filter(graph_.get(), avfilter_get_by_name("buffersink"), "out");
-  if (!sink_) throw Error("out of memory");
-  if ((r = av_opt_set_array(sink_, "pixel_formats", AV_OPT_SEARCH_CHILDREN, 0,
-                            static_cast<unsigned>(formats_.size()), AV_OPT_TYPE_PIXEL_FMT, formats_.data())) < 0 ||
-      (r = avfilter_init_dict(sink_, nullptr)) < 0 ||
-      (r = avfilter_link(outs.p->filter_ctx, outs.p->pad_idx, sink_, 0)) < 0)
-    log.fail("output", r);
   if ((r = avfilter_graph_config(graph_.get(), nullptr)) < 0) log.fail("cannot set up the filter graph", r);
+
+  if (start.num > 0)
+    for (Pad& p : pads_) {
+      p.next = std::min(to_units(start, pad_rate(p), AV_ROUND_DOWN), pad_length(p));
+      if (!p.video) p.next -= p.next % kAudioBlock;
+      started_late_ |= p.next > 0;
+    }
 }
 
-void Engine::feed() {
+void Engine::feed(void* host) {
   // the input that was asked for most often without having a frame; if none was, the one that is furthest behind
   Pad* best = nullptr;
   unsigned best_req = 0;
@@ -266,36 +355,58 @@ void Engine::feed() {
     if (p.eof) continue;
     const unsigned req = av_buffersrc_get_nb_failed_requests(p.src);
     if (!best || req > best_req ||
-        (req == best_req && av_compare_ts(p.next, av_inv_q(inputs_[p.input].fps), best->next,
-                                          av_inv_q(inputs_[best->input].fps)) < 0)) {
+        (req == best_req &&
+         av_compare_ts(p.next, av_inv_q(pad_rate(p)), best->next, av_inv_q(pad_rate(*best))) < 0)) {
       best = &p;
       best_req = req;
     }
   }
   if (!best) throw Error("the filter graph is stuck: it wants input after the end of all clips");
 
-  const VideoInput& in = inputs_[best->input];
+  const int64_t left = pad_length(*best) - best->next;
   int r;
-  if (best->next >= in.frames) {
+  if (left <= 0) {
     best->eof = true;
     r = av_buffersrc_close(best->src, best->next, 0);
   } else {
-    FramePtr f = in.get(best->next);  // may throw; the graph is unchanged then
+    FramePtr f;  // a callback may throw; the graph is unchanged then
+    int64_t n = 1;
+    if (best->video) {
+      const VideoInput& in = *clips_[best->clip].video;
+      f = in.get(best->next, host);
+      f->duration = 1;
+      f->sample_aspect_ratio = in.sar;
+      f->colorspace = in.matrix;
+      f->color_range = in.range;
+      f->chroma_location = in.chroma;
+    } else {
+      const AudioInput& in = *clips_[best->clip].audio;
+      n = std::min<int64_t>(left, kAudioBlock);
+      f.reset(av_frame_alloc());
+      if (!f) throw Error("out of memory");
+      f->format = in.format;
+      f->sample_rate = in.rate;
+      f->nb_samples = static_cast<int>(n);
+      f->duration = n;
+      if (in.mask)
+        av_channel_layout_from_mask(&f->ch_layout, in.mask);
+      else
+        av_channel_layout_default(&f->ch_layout, in.channels);
+      if (av_frame_get_buffer(f.get(), 0) < 0) throw Error("out of memory");
+      in.get(f->data[0], best->next, static_cast<int>(n), host);
+    }
     f->pts = best->next;
-    f->duration = 1;
-    f->time_base = av_inv_q(in.fps);
-    f->sample_aspect_ratio = in.sar;
-    f->colorspace = in.matrix;
-    f->color_range = in.range;
-    f->chroma_location = in.chroma;
-    ++best->next;
+    f->time_base = av_inv_q(pad_rate(*best));
+    best->next += n;
     r = av_buffersrc_add_frame(best->src, f.get());
   }
-  if (r < 0 && r != AVERROR_EOF) throw Error("filter graph: " + err_text(r));
-  if (r == AVERROR_EOF) best->eof = true;  // the graph wants no more of this input
+  if (r == AVERROR_EOF)
+    best->eof = true;  // the graph wants no more of this input
+  else if (r < 0)
+    throw Error("filter graph: " + err_text(r));
 }
 
-FramePtr Engine::pull() {
+FramePtr Engine::pull(void* host) {
   FramePtr f(av_frame_alloc());
   if (!f) throw Error("out of memory");
   while (!ended_) {
@@ -304,54 +415,82 @@ FramePtr Engine::pull() {
     if (r == AVERROR_EOF)
       ended_ = true;
     else if (r == AVERROR(EAGAIN))
-      feed();
+      feed(host);
     else
       throw Error("filter graph: " + err_text(r));
   }
   return nullptr;
 }
 
-int64_t Engine::count_frames() {
-  constexpr int64_t kMax = 10000000;
-  int64_t n = 0;
-  while (pull())
-    if (++n > kMax) throw Error("count=true: the graph does not seem to end, give the length with frames=N");
+// ---- VideoEngine
+
+VideoEngine::VideoEngine(std::string graph, int output, std::vector<Clip> clips, std::vector<AVPixelFormat> formats,
+                         const Options& opt, void* host)
+    : Engine(std::move(graph), output, std::move(clips), opt), formats_(std::move(formats)) {
+  opt_.cache = std::max(opt_.cache, 1);
   open();
-  return n;
+  format_ = static_cast<AVPixelFormat>(av_buffersink_get_format(sink_));
+  width_ = av_buffersink_get_w(sink_);
+  height_ = av_buffersink_get_h(sink_);
+  fps_ = av_buffersink_get_frame_rate(sink_);
+  if (fps_.num <= 0 || fps_.den <= 0) fps_ = {25, 1};
+  frames_ = opt_.frames > 0 ? opt_.frames : length(fps_, host);
+  if (frames_ > INT_MAX) throw Error("the output has too many frames");
+  find_preroll();
+  if (late_start_) {
+    run_to(0, host);
+    if (cache_.empty() || cache_.front().frame->pts == AV_NOPTS_VALUE)
+      late_start_ = false;
+    else
+      first_index_ = index_of(*cache_.front().frame);
+  }
 }
 
-void Engine::run_to(int64_t n) {
+void VideoEngine::set_sink_formats(AVFilterContext* sink) {
+  if (av_opt_set_array(sink, "pixel_formats", AV_OPT_SEARCH_CHILDREN, 0, static_cast<unsigned>(formats_.size()),
+                       AV_OPT_TYPE_PIXEL_FMT, formats_.data()) < 0)
+    throw Error("cannot set the output formats");
+}
+
+int64_t VideoEngine::index_of(const AVFrame& f) const {
+  return av_rescale_q(f.pts, av_buffersink_get_time_base(sink_), av_inv_q(fps_));
+}
+
+void VideoEngine::restart(int64_t wanted) {
+  cache_.clear();
+  next_ = 0;
+  open(wanted > 0 ? start_for(wanted, fps_) : AVRational{0, 1});
+}
+
+void VideoEngine::run_to(int64_t n, void* host) {
   while (!ended_ && (cache_.empty() || cache_.back().n < n)) {
-    FramePtr f = pull();
+    FramePtr f = pull(host);
     if (!f) break;
-    if (index_from_pts_) {
-      index_from_pts_ = false;
-      next_out_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX : index_of(*f) - first_index_;
-      if (next_out_ < 0 || next_out_ > n) {  // the wanted frame does not come from there: from the start
-        open();
+    if (started_late_ && cache_.empty() && next_ == 0) {
+      next_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX : index_of(*f) - first_index_;
+      if (next_ < 0 || next_ > n) {  // the wanted frame does not come from there: from the start
+        restart(0);
         continue;
       }
     }
-    if (f->width != out_.width || f->height != out_.height || f->format != out_.format)
-      throw Error("the graph changed its frame size or format at frame " + std::to_string(next_out_) +
+    if (f->width != width_ || f->height != height_ || f->format != format_)
+      throw Error("the graph changed its frame size or format at frame " + std::to_string(next_) +
                   "; a clip has to keep it");
-    cache_.push_back({next_out_++, std::move(f)});
+    cache_.push_back({next_++, std::move(f)});
     if (cache_.size() > static_cast<size_t>(opt_.cache)) cache_.pop_front();
   }
 }
 
-const AVFrame* Engine::get(int64_t n) {
-  n = std::clamp<int64_t>(n, 0, out_.frames - 1);
-
-  const bool too_early = cache_.empty() ? n < next_out_ : n < cache_.front().n;
-  const bool far_ahead = pre_out_ >= 0 && !ended_ && n > next_out_ + pre_out_ + pre_in_ + opt_.cache;
-  if (!graph_ || too_early || far_ahead) open(n);
-
+const AVFrame* VideoEngine::get(int64_t n, void* host) {
+  n = std::clamp<int64_t>(n, 0, frames_ - 1);
   try {
-    run_to(n);
-    if (cache_.empty() && index_from_pts_) {  // the preroll start gave no frame at all: from the start
-      open();
-      run_to(n);
+    const bool too_early = cache_.empty() ? n < next_ : n < cache_.front().n;
+    const bool far_ahead = late_start_ && !ended_ && n > next_ + opt_.cache + to_units(back_, fps_, AV_ROUND_UP);
+    if (!graph_ || too_early || far_ahead) restart(n);
+    run_to(n, host);
+    if (cache_.empty() && started_late_) {  // nothing came from the late start: from the start
+      restart(0);
+      run_to(n, host);
     }
   } catch (const Error&) {
     graph_.reset();  // its state is unknown: the next request starts over
@@ -361,7 +500,86 @@ const AVFrame* Engine::get(int64_t n) {
   if (cache_.empty()) throw Error("the graph gives no frames");
   // past the graph's end: its last frame
   const int64_t i = std::min<int64_t>(n - cache_.front().n, static_cast<int64_t>(cache_.size()) - 1);
-  return cache_[static_cast<size_t>(i)].frame.get();
+  return cache_[static_cast<size_t>(std::max<int64_t>(i, 0))].frame.get();
+}
+
+// ---- AudioEngine
+
+AudioEngine::AudioEngine(std::string graph, int output, std::vector<Clip> clips, std::vector<AVSampleFormat> formats,
+                         const Options& opt, void* host)
+    : Engine(std::move(graph), output, std::move(clips), opt), formats_(std::move(formats)) {
+  open();
+  format_ = static_cast<AVSampleFormat>(av_buffersink_get_format(sink_));
+  rate_ = av_buffersink_get_sample_rate(sink_);
+  AVChannelLayout l{};
+  if (av_buffersink_get_ch_layout(sink_, &l) < 0) throw Error("the output has no channel layout");
+  channels_ = l.nb_channels;
+  if (l.order == AV_CHANNEL_ORDER_NATIVE) mask_ = l.u.mask;
+  av_channel_layout_uninit(&l);
+  samples_ = length({rate_, 1}, host);
+  find_preroll();
+}
+
+void AudioEngine::set_sink_formats(AVFilterContext* sink) {
+  if (av_opt_set_array(sink, "sample_formats", AV_OPT_SEARCH_CHILDREN, 0, static_cast<unsigned>(formats_.size()),
+                       AV_OPT_TYPE_SAMPLE_FMT, formats_.data()) < 0)
+    throw Error("cannot set the output formats");
+}
+
+void AudioEngine::restart(int64_t wanted) {
+  blocks_.clear();
+  next_ = 0;
+  open(wanted > 0 ? start_for(wanted, {rate_, 1}) : AVRational{0, 1});
+}
+
+void AudioEngine::copy(const FramePtr& f, int64_t at, uint8_t* dst, int64_t start, int64_t count) const {
+  const int64_t a = std::max(at, start), b = std::min(at + f->nb_samples, start + count);
+  const int64_t bytes = static_cast<int64_t>(channels_) * av_get_bytes_per_sample(format_);
+  if (a < b) std::memcpy(dst + (a - start) * bytes, f->data[0] + (a - at) * bytes, static_cast<size_t>((b - a) * bytes));
+}
+
+void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
+  auto* dst = static_cast<uint8_t*>(dst_);
+  const int64_t bytes = static_cast<int64_t>(channels_) * av_get_bytes_per_sample(format_);
+  std::memset(dst, format_ == AV_SAMPLE_FMT_U8 ? 0x80 : 0, static_cast<size_t>(count * bytes));
+  if (start < 0) {
+    dst -= start * bytes;
+    count += start;
+    start = 0;
+  }
+  count = std::min(count, samples_ - start);
+  if (count <= 0) return;
+
+  const int64_t keep = rate_ * int64_t{10};  // samples kept for jumps back
+  try {
+    const int64_t have = blocks_.empty() ? next_ : blocks_.front().at;
+    const bool far_ahead = late_start_ && !ended_ && start > next_ + rate_ + to_units(back_, {rate_, 1}, AV_ROUND_UP);
+    if (!graph_ || start < have || far_ahead) restart(start);
+    for (const Block& b : blocks_) copy(b.frame, b.at, dst, start, count);
+    while (!ended_ && next_ < start + count) {
+      FramePtr f = pull(host);
+      if (!f) break;
+      if (started_late_ && blocks_.empty() && next_ == 0) {
+        next_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX
+                                         : av_rescale_q(f->pts, av_buffersink_get_time_base(sink_), {1, rate_});
+        if (next_ < 0 || next_ > start) {
+          restart(0);
+          continue;
+        }
+      }
+      if (f->format != format_ || f->sample_rate != rate_ || f->ch_layout.nb_channels != channels_)
+        throw Error("the graph changed its audio format; a clip has to keep it");
+      copy(f, next_, dst, start, count);
+      const int n = f->nb_samples;
+      blocks_.push_back({next_, std::move(f)});
+      next_ += n;
+      while (blocks_.size() > 1 && blocks_[1].at < next_ - keep) blocks_.pop_front();
+    }
+  } catch (const Error&) {
+    graph_.reset();
+    blocks_.clear();
+    throw;
+  }
 }
 
 }  // namespace lavfi

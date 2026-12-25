@@ -1,7 +1,7 @@
 # avslavfi: FFmpeg filter graphs in AviSynth+
 
-Runs any FFmpeg filter chain from an AviSynth+ script. State: video on the CPU. Planned: audio, several outputs,
-Vulkan frames (shared with the GPU token frames of mvtools), VapourSynth.
+Runs any FFmpeg filter chain from an AviSynth+ script. State: video and audio on the CPU. Planned: Vulkan
+frames (shared with the GPU token frames of mvtools), VapourSynth.
 
 ```
 LoadPlugin("...\avslavfi.dll")            # the FFmpeg DLLs have to be in the same folder
@@ -9,20 +9,29 @@ LoadPlugin("...\avslavfi.dll")            # the FFmpeg DLLs have to be in the sa
 LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)     # no input
 clip.Lavfi("hqdn3d,unsharp")                             # one input
 Lavfi(a, b, "[0:v][1:v]overlay=10:20")                   # several inputs
+clip.Lavfi("loudnorm=I=-23,aresample=48000")             # sound; the picture passes through
+clip.Lavfi("showwaves=s=1280x200:r=25")                  # sound in, picture out
+clip.Lavfi("[0:v]hqdn3d[v];[0:a]volume=0.5[a]")          # both
+r = clip.Lavfi("split[a][b];[a]hflip[c];[b]vflip[d]")    # several outputs: an array, r[0] and r[1]
 ```
 
 | Function | |
 |---|---|
-| `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads)` | |
-| `LavfiSource(string graph, int frames, bool count, int cache, int threads)` | |
+| `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration)` | |
+| `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration)` | |
 | `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
 
-**Inputs.** `[0:v]`, `[1:v]`, ... are the clips in order, as in ffmpeg.exe. Open inputs without such a label take the
-remaining clips in order.
+**Inputs.** `[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
+without such a label take the remaining clips in order.
 
-**Length.** The output has the duration of the first clip, at the frame rate the graph reports. If the graph ends
-earlier, its last frame is repeated. After filters that change the length in other ways (`select`, `trim`, `concat`,
-...) and for sources it has to be given: `frames=N`, or `count=true`, which runs the graph once to its end when the
+**Outputs.** The first video output and the first audio output make the first clip, the second ones the second clip and
+so on. What a graph does not make passes through from the first input clip; a single picture or sound is given to
+every clip. More than one clip comes as an array. Each output runs a graph of its own with the filters it needs, so
+filters that two outputs share run twice.
+
+**Length.** The output has the duration of the first clip, at the frame rate or sample rate the graph reports. If the
+graph ends earlier, its last frame is repeated, or silence follows; a longer end (`aecho`, `adelay`) is cut. After filters that change the length in other ways (`select`, `trim`, `concat`,
+...) and for sources it has to be given: `frames=N`, `duration=seconds`, or `count=true`, which runs the graph once to its end when the
 script is opened.
 
 **Seeking.** A graph only runs forwards. The last `cache` (16) output frames are kept; any other jump needs a new graph
@@ -44,7 +53,9 @@ format the graph ends with, converted to the nearest AviSynth+ format if there i
 counts for the whole clip). The other properties of the source frame are kept. What filters measure comes out as
 string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 
-**Audio** of the first clip passes through unchanged.
+**Audio** goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
+speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
+unless `aresample=48000` follows it.
 
 ## Build and test
 

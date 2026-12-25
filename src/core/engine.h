@@ -1,24 +1,29 @@
-// Runs an FFmpeg filter graph for a host that asks for frames by number.
+// Runs one output of an FFmpeg filter graph for a host that asks for frames or samples by number.
 //
-// A graph only runs forwards. The engine keeps the most recent output frames; a request before them makes a new graph
-// and runs it again, so that a frame never depends on the order of the requests. When every filter of the graph is
-// known to look back only a few frames (lookback.cpp), the new graph starts just before the wanted frame, otherwise at
-// the first one. preroll sets the distance by hand. Not thread-safe: one call at a time.
+// A graph only runs forwards. The newest part of the output is kept; a request before it makes a new graph and runs it
+// again, so that the output never depends on the order of the requests. When every filter is known to look back only a
+// little (lookback.cpp), the new graph starts just before the wanted place, otherwise at 0. preroll sets the distance
+// by hand. Not thread-safe: one call at a time per engine.
+//
+// Every output of a graph has an engine and a graph of its own, made of the filters that output depends on only.
 #pragma once
+
+#include "core/slice_pool.h"
 
 extern "C" {
 #include <libavfilter/avfilter.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
+#include <libavutil/samplefmt.h>
 }
-
-#include "core/slice_pool.h"
 
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,6 +39,7 @@ struct FrameDeleter {
 };
 using FramePtr = std::unique_ptr<AVFrame, FrameDeleter>;
 
+// `host` in the callbacks: what the caller gave to get() (AviSynth's environment). They may throw.
 struct VideoInput {
   AVPixelFormat format = AV_PIX_FMT_NONE;
   int width = 0, height = 0;
@@ -43,82 +49,157 @@ struct VideoInput {
   AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
   AVChromaLocation chroma = AVCHROMA_LOC_UNSPECIFIED;
   int64_t frames = 0;
-  // frame n (0 <= n < frames); the engine sets its timestamps and the properties above. May throw.
-  std::function<FramePtr(int64_t n)> get;
+  // frame n (0 <= n < frames); the engine sets its timestamps and the properties above
+  std::function<FramePtr(int64_t n, void* host)> get;
+};
+
+struct AudioInput {
+  AVSampleFormat format = AV_SAMPLE_FMT_NONE;  // interleaved
+  int rate = 0;
+  uint64_t mask = 0;  // speakers (AV_CH_*); 0: FFmpeg's default for this number of channels
+  int channels = 0;
+  int64_t samples = 0;
+  std::function<void(void* dst, int64_t start, int count, void* host)> get;
+};
+
+struct Clip {
+  std::optional<VideoInput> video;
+  std::optional<AudioInput> audio;
 };
 
 constexpr int64_t kFromStart = -1, kAuto = -2;
 
 struct Options {
-  int64_t frames = -1;  // output length; < 0: work it out
-  bool count = false;   // work it out by running the graph to its end once
-  int64_t preroll = kAuto; // output frames to start before a wanted one; kAuto: see above; kFromStart: always from 0
-  int cache = 16;       // output frames kept
-  int threads = 0;      // of the graph; 0: automatic
+  AVRational duration{0, 0};  // of the output, in seconds; den 0: work it out
+  int64_t frames = -1;        // the same in output frames (video)
+  bool count = false;         // work it out by running the graph to its end once
+  int64_t preroll = kAuto;    // video frames to start before a wanted place; kAuto: see above; kFromStart: from 0
+  int cache = 16;             // output frames kept
+  int threads = 0;            // for the filters; 0: automatic
 };
 
-struct VideoOutput {
-  AVPixelFormat format = AV_PIX_FMT_NONE;
-  int width = 0, height = 0;
-  AVRational fps{25, 1};
-  int64_t frames = 0;
+struct Shape {
+  std::vector<AVMediaType> outputs;  // the open ones, in order
+  bool reads_video = false;
 };
+Shape shape_of(const std::string& graph);
 
 class Engine {
  public:
-  // out_formats: the pixel formats the host can take (the graph converts to one of them when needed)
-  Engine(std::string graph, std::vector<VideoInput> inputs, std::vector<AVPixelFormat> out_formats, const Options& opt);
-  ~Engine();
+  virtual ~Engine() = default;
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  const VideoOutput& output() const { return out_; }
-  // Output frame n; valid until the next call. After the graph's end its last frame is repeated.
-  const AVFrame* get(int64_t n);
+ protected:
+  Engine(std::string graph, int output, std::vector<Clip> clips, const Options& opt);
 
- private:
-  struct Pad {              // an open input of the graph
-    size_t input;           // index into inputs_
-    AVFilterContext* src;
-    int64_t next;           // input frame to feed next
-    bool eof;
-  };
+  void open(AVRational start = {0, 1});  // new graph; its inputs start at this time (seconds)
+  FramePtr pull(void* host);             // next piece of output; null: end
+  void find_preroll();                   // sets late_start_ / back_
+  int64_t length(AVRational rate, void* host);  // of the output, in units of 1/rate
+  // the time to start at for a wanted time; 0 when it has to be from the start
+  AVRational start_for(int64_t wanted, AVRational rate) const;
+
+  virtual void set_sink_formats(AVFilterContext* sink) = 0;
+  virtual int64_t units(const AVFrame& f) const = 0;  // frames or samples in f
+
+  Options opt_;
+  AVFilterContext* sink_ = nullptr;
+  bool ended_ = false;
+  bool started_late_ = false;  // the current graph does not start at 0
+  bool late_start_ = false;    // graphs may start late
+  AVRational back_{0, 1};      // by this time before the wanted one
+  std::unique_ptr<SlicePool> pool_;  // outlives the graphs
   struct GraphDeleter {
     void operator()(AVFilterGraph* g) const { avfilter_graph_free(&g); }
   };
+  std::unique_ptr<AVFilterGraph, GraphDeleter> graph_;
 
-  void open(int64_t wanted = 0);  // new graph that will give output frame `wanted` (0: the inputs start at frame 0)
-  void find_preroll();
-  void feed();
-  FramePtr pull();               // next output frame; null: end
-  void run_to(int64_t n);        // fills cache_ up to frame n or the end
-  int64_t index_of(const AVFrame& f) const;  // the number a frame has by its time
+ private:
+  struct Pad {  // an open input of the graph
+    size_t clip;
+    bool video;
+    AVFilterContext* src;
+    int64_t next;  // input frame / sample to feed next
+    bool eof;
+  };
+  void feed(void* host);
+  AVRational pad_rate(const Pad& p) const;
+  int64_t pad_length(const Pad& p) const;
   bool same_rates() const;
   void check_length_known() const;
-  int64_t count_frames();
 
   std::string desc_;
-  std::vector<VideoInput> inputs_;
-  std::vector<AVPixelFormat> formats_;
-  Options opt_;
-  VideoOutput out_;
-
-  std::unique_ptr<SlicePool> pool_;  // outlives the graphs
-  std::unique_ptr<AVFilterGraph, GraphDeleter> graph_;
+  int output_;
+  std::vector<Clip> clips_;
   std::vector<Pad> pads_;
-  AVFilterContext* sink_ = nullptr;
-  int64_t pre_out_ = -1;         // a graph for frame n starts pre_out_ output + pre_in_ input frames before; -1: at 0
-  int64_t pre_in_ = 0;
-  int64_t first_index_ = 0;      // what the time of output frame 0 says its number is (tblend: 1)
-  bool index_from_pts_ = false;  // the graph did not start at frame 0: its first frame's number comes from its time
-  int64_t next_out_ = 0;         // number of the frame pull() gives next
-  bool ended_ = false;
+};
 
+class VideoEngine : public Engine {
+ public:
+  // formats: the pixel formats the host can take (the graph converts to one of them when needed)
+  VideoEngine(std::string graph, int output, std::vector<Clip> clips, std::vector<AVPixelFormat> formats,
+              const Options& opt, void* host);
+
+  AVPixelFormat format() const { return format_; }
+  int width() const { return width_; }
+  int height() const { return height_; }
+  AVRational fps() const { return fps_; }
+  int64_t frames() const { return frames_; }
+  // Output frame n; valid until the next call. After the graph's end its last frame is repeated.
+  const AVFrame* get(int64_t n, void* host);
+
+ private:
+  void set_sink_formats(AVFilterContext* sink) override;
+  int64_t units(const AVFrame&) const override { return 1; }
+  void restart(int64_t wanted);
+  void run_to(int64_t n, void* host);
+  int64_t index_of(const AVFrame& f) const;  // the number a frame has by its time
+
+  std::vector<AVPixelFormat> formats_;
+  AVPixelFormat format_ = AV_PIX_FMT_NONE;
+  int width_ = 0, height_ = 0;
+  AVRational fps_{25, 1};
+  int64_t frames_ = 0;
+  int64_t first_index_ = 0;  // what the time of output frame 0 says its number is (tblend: 1)
+  int64_t next_ = 0;         // number of the frame pull() gives next
   struct Cached {
     int64_t n;
     FramePtr frame;
   };
-  std::deque<Cached> cache_;     // consecutive numbers, the newest last
+  std::deque<Cached> cache_;  // consecutive numbers, the newest last
+};
+
+class AudioEngine : public Engine {
+ public:
+  AudioEngine(std::string graph, int output, std::vector<Clip> clips, std::vector<AVSampleFormat> formats,
+              const Options& opt, void* host);
+
+  AVSampleFormat format() const { return format_; }  // interleaved
+  int rate() const { return rate_; }
+  int channels() const { return channels_; }
+  uint64_t mask() const { return mask_; }  // 0: unknown
+  int64_t samples() const { return samples_; }
+  // Samples start .. start + count - 1; silence outside of the output.
+  void get(void* dst, int64_t start, int64_t count, void* host);
+
+ private:
+  void set_sink_formats(AVFilterContext* sink) override;
+  int64_t units(const AVFrame& f) const override { return f.nb_samples; }
+  void restart(int64_t wanted);
+  void copy(const FramePtr& f, int64_t at, uint8_t* dst, int64_t start, int64_t count) const;
+
+  std::vector<AVSampleFormat> formats_;
+  AVSampleFormat format_ = AV_SAMPLE_FMT_NONE;
+  int rate_ = 0, channels_ = 0;
+  uint64_t mask_ = 0;
+  int64_t samples_ = 0;
+  struct Block {
+    int64_t at;
+    FramePtr frame;
+  };
+  std::deque<Block> blocks_;  // without gaps, the newest last
+  int64_t next_ = 0;          // first sample of the next block
 };
 
 }  // namespace lavfi
