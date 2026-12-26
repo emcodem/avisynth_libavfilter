@@ -41,7 +41,8 @@ Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
 
 ## Prefetch
 
-Chains overlap since 2026-12-26. Next: several graphs per filter. Measurements and plan: [PREFETCH.md](PREFETCH.md).
+Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. Next: why
+Vulkan is slower with Prefetch. Measurements and plan: [PREFETCH.md](PREFETCH.md).
 
 ## Seeking
 

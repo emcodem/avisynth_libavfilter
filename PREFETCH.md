@@ -108,7 +108,37 @@ Same machine and settings. No restart and no extra frame in any case.
 - 16 slice threads per graph are now slower than one (`chain4_mt` against `chain4`).
 - `vulkan` is still slower with Prefetch than without: upload (0.3 to 1.0 ms) and graph (2.7 to 3.6 ms) take longer. Open.
 
+## Is the pool worth it? 2026-12-26
+
+`python tests\pool.py`: K graphs by script, as above, with the plugin after steps 1 and 2. 4060 box, `Prefetch(14)`, best of 2, frames
+per second without the time of the source alone. The scope cases and `signalstats` are UHD, the rest 1080p.
+
+| Case | 1 graph, auto threads | 1 x 1 thread | 2 x 1 | 4 x 1 | 4 x 4 | 8 x 1 |
+|---|---|---|---|---|---|---|
+| gblur | 395 | 324 | 732 | 953 | 980 | 725 |
+| nlmeans | 1.4 | 0.7 | 1.2 | 1.6 | 2.3 | 1.8 |
+| bilateral | **283** | 68 | 120 | 171 | 222 | 156 |
+| sab | 15.4 | 15.5 | 30.1 | 49.2 | 48.9 | 53.8 |
+| `chain4` | 86 | 108 | 124 | 110 | 107 | 98 |
+| `between_avs` | 151 | 142 | 174 | 159 | 158 | 146 |
+| signalstats | 32.7 | 7.4 | 15.3 | 32.8 | 63.0 | 66.3 |
+| `LavfiScope(gpu=false)` | 16.8 | | 26.5 | 33.6 | | 28.9 |
+| `LavfiScope(gpu=true)` | 66.6 | | 87.5 | 67.1 | | 41.2 |
+
+- One filter alone gains up to 3.5 times (`sab`), whole scripts 15% (`chain4`, `between_avs`): the overlap of steps 1 and 2 has
+  taken most of it already.
+- An automatic pool would have to know when not to: `bilateral` loses with every split, the scope on the GPU with 8.
+- The scope on the CPU doubles, but stays below 50 fps. On the GPU it is above that with one graph (made-up source; 46 fps
+  was measured before with a real file, see TODO.md).
+- Same pictures in every case that can be compared, also `waveform`, `vectorscope`, `signalstats` (`--md5`, 24 frames). The scope
+  cannot be split by script for real use: `SelectEvery` changes the times, so its time code would be wrong.
+
+**Result: no pool for now.** Who has one slow filter can split it in the script (`samples\11_several_graphs.avs`). The pool
+comes back if a real script needs it, then as `graphs=N` set by the user, not automatic.
+
 ## Strategy
+
+(The pool in this section is not built, see above.)
 
 **What is allowed comes from knowledge, how much is used comes from measuring.** A wrong guess about speed costs time; a wrong
 guess about look-back gives wrong pictures.
@@ -138,10 +168,10 @@ together with `preroll=M`, meaning "M frames before are enough" (`LavfiScope` wo
       but not asked for yet stays longer than `cache`, up to a limit. Ends the restarts.
 - [x] 2. Overlap, for every class: input frames fetched before the lock, output copied after it. The engine guesses the input
       frames from the rates and from how far the inputs ran ahead; `feed()` still fetches what is missing.
-- [ ] 3. Pool for class A, jumps ahead inside a graph. To check: every filter of the table with jumping times, against a run
+- [ ] 3. (Put off, see "Is the pool worth it?") Pool for class A, jumps ahead inside a graph. To check: every filter of the table with jumping times, against a run
       from the start.
-- [ ] 4. Pool for class B with blocks. `graphs`, and class C with `preroll`.
-- [ ] 5. Threads per graph: fewer when several graphs run.
+- [ ] 4. (Put off) Pool for class B with blocks. `graphs`, and class C with `preroll`.
+- [ ] 5. (Put off) Threads per graph: fewer when several graphs run.
 - [ ] 6. Audio as before, without loss. Vulkan: a small pool (GPU memory); why does Prefetch make it slower?
 
 Done when, at any thread count: no restarts in a run from start to end, `extra` is 0, same pictures; `chain4_temporal` is limited by
