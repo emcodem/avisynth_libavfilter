@@ -526,6 +526,14 @@ if not (MVT / "mvtools2.dll").exists():
     CASES = {k: v for k, v in CASES.items() if "vk_" not in k or k in ("vk_in_lavfi", "err_vk_hint", "err_vk_no_mvtools", "vk_no_mvtools")}
 
 
+try:
+    import bursts
+    OUT.mkdir(exist_ok=True)
+    CASES.update(bursts.Tests(OUT, REF, hear, error, PLUGIN).cases())
+except ImportError:
+    print("SKIPPED: the tests of LavfiDecode, they need numpy")
+
+
 def one(name):
     t = time.time()
     try:

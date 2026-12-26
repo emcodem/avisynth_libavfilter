@@ -22,6 +22,7 @@ clip.LavfiVk("bwdif_vulkan=1").CudaDownload()            # Vulkan filters, GPU t
 | `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)` | |
 | `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)` | |
 | `LavfiVk(...)`, `LavfiVkSource(...)` | the same arguments; the graph works on Vulkan frames |
+| `LavfiDecode(clip c, int channels)` | decodes data in PCM sound, see below |
 | `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
 
 **Inputs.** `[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
@@ -61,6 +62,25 @@ speaker mask. The newest 10 s of the output are kept. A filter can change the sa
 unless `aresample=48000` follows it.
 
 **Measuring.** `log="file"` writes one line per request with the time of each part; [PREFETCH.md](PREFETCH.md) explains it.
+
+## Coded sound in PCM
+
+```
+r = LavfiSource("amovie='D\:/clips/test.mxf':s='a\:2+a\:3'[a][b]", duration=60)    # two mono tracks
+MergeChannels(r[0], r[1]).LavfiDecode(channels=6)
+```
+
+`LavfiDecode` decodes data bursts (IEC 61937, SMPTE ST 337) in stereo PCM. Nothing has to be set: every burst says by itself
+what it is and whether it has 16, 20 or 24 bit words, in PCM of 16, 24 or 32 bit. The stream may change at any place
+between kinds of bursts and normal PCM.
+
+- The sound must arrive unchanged, as integers: no volume, no resampling, no float.
+- The output is float, at the sample rate of the PCM, with `channels` (8) channels; the ones a part does not have are
+  silent. Normal PCM is copied to the first two. The channel order is that of FFmpeg's decoder.
+- A burst sounds from where it is in the PCM. Damaged bursts and unknown data are silent. One exception: the rest of a burst that
+  was cut, with normal PCM after it, cannot be recognised and is loud noise.
+- Jumps are fast and give the same samples as a run from the start.
+- Data types: the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.
 
 ## Vulkan
 

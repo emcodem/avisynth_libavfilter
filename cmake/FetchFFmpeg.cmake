@@ -20,7 +20,8 @@ endif()
 
 add_library(ffmpeg_libs INTERFACE)
 target_include_directories(ffmpeg_libs SYSTEM INTERFACE "${_ff}/include")
-target_link_libraries(ffmpeg_libs INTERFACE "${_ff}/lib/avfilter.lib" "${_ff}/lib/avutil.lib")
+target_link_libraries(ffmpeg_libs INTERFACE "${_ff}/lib/avcodec.lib" "${_ff}/lib/avfilter.lib" "${_ff}/lib/avutil.lib"
+  "${_ff}/lib/swresample.lib")
 # avfilter needs all of the others (movie= reads files through avformat / avcodec)
 file(GLOB FFMPEG_DLLS "${_ff}/bin/av*.dll" "${_ff}/bin/sw*.dll")
 list(FILTER FFMPEG_DLLS EXCLUDE REGEX "avdevice")
