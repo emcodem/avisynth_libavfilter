@@ -1,4 +1,4 @@
-"""Tests of LavfiDecode: data bursts in PCM (part of run_tests.py). Needs numpy.
+"""Tests of LavfiDecodeFromPCM: data bursts in PCM (part of run_tests.py). Needs numpy.
 
 Most streams are made by ffmpeg.exe. It has no encoder for data type 0x1C: those tests use FFmpeg's own sample
 (https://fate-suite.ffmpeg.org/dolby_e/16-11), saved as tests/out/burst_sample_1c.raw, and are skipped without it.
@@ -52,7 +52,7 @@ class Tests:
     # ---- tests
     def codec(self, name, codec, rate=48000, close=0.0):
         x = self.coded(name, codec)
-        got = self.decode(name, self.clip(name, x, rate=rate) + ".LavfiDecode(channels=2)", 2)
+        got = self.decode(name, self.clip(name, x, rate=rate) + ".LavfiDecodeFromPCM(channels=2)", 2)
         return same(got, self.want(name, "spdif", x, rate).reshape(-1, 2), close, edge=300 if rate != 48000 else 0)
 
     def mix(self, name, bits=16):
@@ -66,7 +66,7 @@ class Tests:
             x = self.coded_1c()
             parts += [("s337m", x[:1920 * 70]), ("pcm", noise(1920)), ("s337m", x[1920 * 70:1920 * 71])]
         parts.append(("pcm", noise(100000)))
-        return parts, self.clip(name, np.concatenate([p for _, p in parts]), 16) + ".LavfiDecode(channels=6)"
+        return parts, self.clip(name, np.concatenate([p for _, p in parts]), 16) + ".LavfiDecodeFromPCM(channels=6)"
 
     def changes(self, name):
         parts, script = self.mix(name)
@@ -102,7 +102,7 @@ class Tests:
             bits = (16, 20, 24)[i // 30]
             data = to_bits(b[4:4 + b[3] // 16], 16)
             out.append(burst(bits, 1, int(b[3]), to_words(data, bits), 1536))
-        got = self.decode(name, self.clip(name, np.concatenate(out), 24) + ".LavfiDecode(channels=2)", 2)
+        got = self.decode(name, self.clip(name, np.concatenate(out), 24) + ".LavfiDecodeFromPCM(channels=2)", 2)
         return same(got, self.want(name, "spdif", x).reshape(-1, 2)[:len(got)], CLOSE)
 
     def word_sizes_1c(self, name, bits, container):
@@ -110,7 +110,7 @@ class Tests:
         x = self.coded_1c()
         x = x[:len(x) // 1920 * 1920]
         y = np.concatenate([burst(bits, 0x1C, 3648 * bits, repack_1c(b[4:4 + 3644], bits), 1920) for b in x.reshape(-1, 3840)]) if bits > 16 else x.astype("u4") << 8
-        got = self.decode(name, self.clip(name, y << (container - 24), container) + ".LavfiDecode(channels=6)", 6)
+        got = self.decode(name, self.clip(name, y << (container - 24), container) + ".LavfiDecodeFromPCM(channels=6)", 6)
         return same(got, self.want(name, "s337m", x).reshape(-1, 6)[:len(got)], 0, edge=64)
 
     def cases(self):
@@ -118,8 +118,8 @@ class Tests:
             "ac3": ("ac3", 48000, CLOSE), "eac3": ("eac3", 192000, CLOSE), "dts": ("dca",), "aac": ("aac",), "mp3": ("libmp3lame",), "mp2": ("mp2",)}.items()}
         c["burst_changes"], c["burst_jumps"], c["burst_word_sizes"] = self.changes, self.jumps, self.word_sizes
         tone = 'BlankClip(length=50, width=64, height=64, fps=25, audio_rate=48000, {})'
-        c["burst_err_channels"] = lambda n: self.error(n, tone.format("channels=1") + ".LavfiDecode()", "must have the 2 channels")
-        c["burst_err_float"] = lambda n: self.error(n, tone.format('channels=2, sample_type="float"') + ".LavfiDecode()", "unchanged 16, 24 or 32 bit")
+        c["burst_err_channels"] = lambda n: self.error(n, tone.format("channels=1") + ".LavfiDecodeFromPCM()", "must have the 2 channels")
+        c["burst_err_float"] = lambda n: self.error(n, tone.format('channels=2, sample_type="float"') + ".LavfiDecodeFromPCM()", "unchanged 16, 24 or 32 bit")
         if self.sample.exists():
             for bits, container in ((16, 24), (20, 24), (20, 32), (24, 24)):
                 c[f"burst_1c_{bits}_in_{container}"] = lambda n, b=bits, k=container: self.word_sizes_1c(n, b, k)

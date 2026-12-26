@@ -1,7 +1,7 @@
 // AviSynth+ adapter: Lavfi(clips..., graph), LavfiSource(graph), LavfiVersion()
 // LavfiVk(clips..., graph), LavfiVkSource(graph): the graph works on Vulkan frames; takes normal frames and the GPU token frames of mvtools,
 // gives token frames
-// LavfiDecode(clip): decodes data bursts in the PCM sound
+// LavfiDecodeFromPCM(clip): decodes data bursts in the PCM sound
 //
 // The k-th open video output and the k-th open audio output of a graph make the k-th clip. A graph with one output of a
 // type gives it to every clip; without any, the picture / sound of the first input clip passes through.
@@ -637,7 +637,7 @@ class Decoded : public IClip {
       Host host{env};
       decoder_.get(static_cast<float*>(buf), start, count, &host);
     } catch (const Error& e) {
-      env->ThrowError("LavfiDecode: %s", env->SaveString(e.what()));
+      env->ThrowError("LavfiDecodeFromPCM: %s", env->SaveString(e.what()));
     }
   }
   bool __stdcall GetParity(int n) override { return source_->GetParity(n); }
@@ -781,7 +781,7 @@ AVSValue __cdecl create_decode(AVSValue args, void*, IScriptEnvironment* env) {
     if (!clip->GetVideoInfo().HasAudio()) throw Error("the clip has no sound");
     return new Decoded(clip, args[1].AsInt(8));
   } catch (const Error& e) {
-    env->ThrowError("LavfiDecode: %s", env->SaveString(e.what()));
+    env->ThrowError("LavfiDecodeFromPCM: %s", env->SaveString(e.what()));
   }
   return AVSValue();  // (not reached)
 }
@@ -803,7 +803,7 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
                    const_cast<char*>("gpu"));
   env->AddFunction("LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, nullptr);
   env->AddFunction("LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, const_cast<char*>("gpu"));
-  env->AddFunction("LavfiDecode", "c[channels]i", create_decode, nullptr);
+  env->AddFunction("LavfiDecodeFromPCM", "c[channels]i", create_decode, nullptr);
   env->AddFunction("LavfiVersion", "", version, nullptr);
   return "FFmpeg filter graphs for AviSynth+";
 }

@@ -39,7 +39,7 @@ Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
   no problem was reported, but this was not tested on purpose.)
 - `LavfiVk` with Prefetch, except that sample 8 runs with it.
 
-- `LavfiDecode` with bursts that do not last a whole number of samples (1601.6): the code is there, but there was no such stream.
+- `LavfiDecodeFromPCM` with bursts that do not last a whole number of samples (1601.6): the code is there, but there was no such stream.
 
 ## Prefetch
 

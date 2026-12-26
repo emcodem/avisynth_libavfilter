@@ -531,7 +531,7 @@ try:
     OUT.mkdir(exist_ok=True)
     CASES.update(bursts.Tests(OUT, REF, hear, error, PLUGIN).cases())
 except ImportError:
-    print("SKIPPED: the tests of LavfiDecode, they need numpy")
+    print("SKIPPED: the tests of LavfiDecodeFromPCM, they need numpy")
 
 
 def one(name):

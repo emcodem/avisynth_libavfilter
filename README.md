@@ -22,7 +22,7 @@ clip.LavfiVk("bwdif_vulkan=1").CudaDownload()            # Vulkan filters, GPU t
 | `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)` | |
 | `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)` | |
 | `LavfiVk(...)`, `LavfiVkSource(...)` | the same arguments; the graph works on Vulkan frames |
-| `LavfiDecode(clip c, int channels)` | decodes data in PCM sound, see below |
+| `LavfiDecodeFromPCM(clip c, int channels)` | decodes data in PCM sound, see below |
 | `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
 
 **Inputs.** `[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
@@ -67,10 +67,10 @@ unless `aresample=48000` follows it.
 
 ```
 r = LavfiSource("amovie='D\:/clips/test.mxf':s='a\:2+a\:3'[a][b]", duration=60)    # two mono tracks
-MergeChannels(r[0], r[1]).LavfiDecode(channels=6)
+MergeChannels(r[0], r[1]).LavfiDecodeFromPCM(channels=6)
 ```
 
-`LavfiDecode` decodes data bursts (IEC 61937, SMPTE ST 337) in stereo PCM. Nothing has to be set: every burst says by itself
+`LavfiDecodeFromPCM` decodes data bursts (IEC 61937, SMPTE ST 337) in stereo PCM. Nothing has to be set: every burst says by itself
 what it is and whether it has 16, 20 or 24 bit words, in PCM of 16, 24 or 32 bit. The stream may change at any place
 between kinds of bursts and normal PCM.
 
