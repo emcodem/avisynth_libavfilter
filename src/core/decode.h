@@ -2,8 +2,9 @@
 // may switch between bursts of any kind and normal PCM. Which data types are known is a table in decode.cpp.
 //
 // The output has the sample rate of the PCM and a fixed number of channels. A burst sounds from where it is in the PCM,
-// for as long as it lasts when decoded; everything else is copied. The output is made in blocks of fixed places, each
-// from the PCM around it alone, so that it never depends on the order of the requests.
+// for as long as it lasts when decoded; everything else is copied. The input is read and decoded along with the requests,
+// one burst ahead. The decoders start anew at fixed places, a little before each block of the output, so that it never
+// depends on the order of the requests.
 // Not thread-safe: one call at a time.
 #pragma once
 
@@ -25,10 +26,7 @@ class BurstDecoder {
 
  private:
   struct Burst;
-  struct Block {
-    int64_t index;
-    std::vector<float> samples;
-  };
+  struct Block;
   struct CodecDeleter {
     void operator()(AVCodecContext* c) const;
   };
@@ -36,19 +34,19 @@ class BurstDecoder {
     void operator()(SwrContext* s) const;
   };
 
-  const Block& block(int64_t index, void* host);
-  void read(int64_t from, int64_t to, void* host);  // makes this the window
-  std::vector<Burst> find(int64_t from, int64_t to) const;
-  void decode(Burst& b, bool continues);
-  std::vector<float> stretch(const Burst* before, const Burst* first, const Burst* last, const Burst* after);
+  Block& block(int64_t index);
+  void make(Block& k, int64_t upto, void* host);  // the block's samples before upto
+  void need(int64_t from, int64_t to, void* host);  // these are in the window then
+  void find(Block& k, int64_t upto, void* host);  // the bursts that start before upto
+  void decode(Block& k, Burst& b, void* host);
+  std::vector<float> stretch(const Burst* before, const Burst& b, const Burst* after);
 
   AudioInput in_;
   int channels_;
   std::vector<uint32_t> words_;  // the window: PCM as 32 bit, left and right in turn
   int64_t words_at_ = 0;         // its first sample
-  std::unique_ptr<AVCodecContext, CodecDeleter> codec_;
   std::map<std::pair<std::pair<int, int>, int>, std::unique_ptr<SwrContext, SwrDeleter>> resamplers_;
-  std::deque<Block> blocks_;  // the newest last
+  std::deque<std::unique_ptr<Block>> blocks_;  // the newest last
 };
 
 }  // namespace lavfi
