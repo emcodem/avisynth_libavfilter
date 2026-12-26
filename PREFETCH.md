@@ -182,6 +182,17 @@ UHD 50p DNxHR with sound, `samples\10_scope.avs`, 380 frames, start included:
 `signalstats` takes 26 ms per frame of the real file (16 with the made-up source above). With two graphs it is 35 each: the
 CPU is full, more overlap brings nothing. 6 or 8 threads are not faster than 4.
 
+**Later that day: no `signalstats`, and a simpler script.** The seven numbers now come from AviSynth (`YPlaneMin`, `AverageLuma`, ...
+in one `ScriptClip`) with and without GPU, and there are no even and odd graphs any more. Same runs, `Prefetch(4)`:
+
+| fps | before | numbers left out | now |
+|---|---|---|---|
+| `gpu=true` | 93 | 93 | 75 |
+| `gpu=false` | 45 | 68 | 66 |
+
+The GPU version pays for it: its shader counted the numbers for nothing, but needed its own font. Drawing the numbers with `Subtitle`
+instead of `Text` cost much more (56 and 49 fps): it renders the whole picture.
+
 More than 4 threads were slower, over ssh (6 threads: 49 fps, 4: 58). `python tests\scope_speed.py file` measures it.
 
 ## Strategy

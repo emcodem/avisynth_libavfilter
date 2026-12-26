@@ -65,8 +65,8 @@ Windows only so far. To do:
 
 ## Scope sample (`samples/LavfiScope.avsi`)
 
-UHD 50p HLG: 98 fps with the Vulkan shader on the 4060 box, 46 with `gpu=false` (PREFETCH.md). There the CPU
-is full, `signalstats` takes the most; only less work per frame would help.
+UHD 50p HLG: 75 fps with the Vulkan shader on the 4060 box, 66 with `gpu=false` (PREFETCH.md). The minimum, maximum and average
+of the planes, by AviSynth on the CPU, cost the shader version 18 fps.
 
 ## Later
 
