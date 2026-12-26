@@ -7,6 +7,7 @@
 #include <avisynth.h>
 
 #include "core/engine.h"
+#include "core/trace.h"
 #include "gpu/vulkan.h"
 
 extern "C" {
@@ -19,6 +20,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -315,10 +317,32 @@ lavfi::AudioInput audio_input(const PClip& clip) {
   return in;
 }
 
+using lavfi::Clock;
+
+// where a stream writes its requests; nowhere without a file
+struct Log {
+  std::shared_ptr<lavfi::Trace> file;
+  int filter = 0;
+  void add(const lavfi::Trace::Request& r, const lavfi::Stats& s) const {
+    if (file) file->add(filter, r, s);
+  }
+};
+
 // An output of the graph. Several clips can share one, so it has a lock of its own.
 struct AudioStream {
   std::mutex m;
   std::unique_ptr<lavfi::AudioEngine> engine;
+  Log log;
+
+  void get(void* buf, int64_t start, int64_t count, IScriptEnvironment* env) {
+    lavfi::Trace::Request r{'A', start, Clock::now(), {}, {}, {}};
+    std::lock_guard<std::mutex> l(m);
+    r.locked = Clock::now();
+    engine->stats = {};
+    engine->get(buf, start, count, env);
+    r.made = r.done = Clock::now();
+    log.add(r, engine->stats);
+  }
 };
 struct VideoStream {
   std::mutex m;
@@ -326,6 +350,7 @@ struct VideoStream {
   // output on the GPU: token frames
   std::unique_ptr<lavfi::TokenExchange> exchange;
   unsigned long long producer = 0;
+  Log log;
 
   ~VideoStream() {
     if (producer) lavfi::MvtoolsGpu::get().producer_unregister(producer);  // no regenerate() runs after this
@@ -336,18 +361,32 @@ struct VideoStream {
     producer = lavfi::MvtoolsGpu::get().producer_register(regenerate, this);
   }
   PVideoFrame get(int n, const VideoInfo& vi, IScriptEnvironment* env) {
+    lavfi::Trace::Request r{'V', n, Clock::now(), {}, {}, {}};
     std::lock_guard<std::mutex> l(m);
+    r.locked = Clock::now();
+    engine->stats = {};
     const AVFrame* f = engine->get(n, env);
-    if (!exchange) return to_avs(f, vi, nullptr, env);
-    const lavfi::TokenHeader h = exchange->to_token(f, producer, n);
-    return to_avs(f, vi, &h, env);
+    r.made = Clock::now();
+    lavfi::TokenHeader h;
+    if (exchange) h = exchange->to_token(f, producer, n);
+    PVideoFrame out = to_avs(f, vi, exchange ? &h : nullptr, env);
+    r.done = Clock::now();
+    log.add(r, engine->stats);
+    return out;
   }
   // mvtools dropped the picture of a token and wants it again
   static int regenerate(void* user, int n, void* env, lavfi::TokenHeader* out) {
     try {
       auto* s = static_cast<VideoStream*>(user);
+      lavfi::Trace::Request r{'R', n, Clock::now(), {}, {}, {}};
       std::lock_guard<std::mutex> l(s->m);
-      *out = s->exchange->to_token(s->engine->get(n, env), s->producer, n);
+      r.locked = Clock::now();
+      s->engine->stats = {};
+      const AVFrame* f = s->engine->get(n, env);
+      r.made = Clock::now();
+      *out = s->exchange->to_token(f, s->producer, n);
+      r.done = Clock::now();
+      s->log.add(r, s->engine->stats);
       return 0;
     } catch (...) {
       return -2;
@@ -402,8 +441,7 @@ class Lavfi : public IClip {
       return;
     }
     try {
-      std::lock_guard<std::mutex> l(audio_->m);
-      audio_->engine->get(buf, start, count, env);
+      audio_->get(buf, start, count, env);
     } catch (const Error& e) {
       env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
     }
@@ -422,7 +460,10 @@ class Lavfi : public IClip {
 
 // on_gpu: the graph's video inputs and outputs are Vulkan frames
 AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu, lavfi::Options opt,
-                IScriptEnvironment* env) {
+                const std::shared_ptr<lavfi::Trace>& trace, IScriptEnvironment* env) {
+  const auto start_log = [&](auto& stream, const char* what) {
+    if (trace) stream.log = {trace, trace->add_filter(what + stream.engine->settings())};
+  };
   std::shared_ptr<lavfi::VulkanDevice> vulkan;
   if (on_gpu) vulkan = lavfi::VulkanDevice::get();
   opt.hw_device = [vulkan]() mutable {
@@ -454,6 +495,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
       video.back()->engine =
           std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, env);
       if (video.back()->engine->format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
+      start_log(*video.back(), "video, ");
     }
   if (opt.frames > 0 && !opt.duration.den) {  // for the sound: as long as the picture
     AVRational fps{0, 1};
@@ -470,6 +512,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
       audio.push_back(std::make_shared<AudioStream>());
       audio.back()->engine =
           std::make_unique<lavfi::AudioEngine>(graph, static_cast<int>(i), inputs, sample_formats, opt, env);
+      start_log(*audio.back(), "audio, ");
     }
   if (types.empty()) throw Error("the graph has no open output");
 
@@ -501,6 +544,12 @@ lavfi::Options options(const AVSValue& frames, const AVSValue& count, const AVSV
   return o;
 }
 
+std::shared_ptr<lavfi::Trace> log_file(const AVSValue& log) {
+  const char* everywhere = std::getenv("AVSLAVFI_LOG");  // for scripts that hide their Lavfi calls in functions
+  const std::string path = log.AsString(everywhere ? everywhere : "");
+  return path.empty() ? nullptr : lavfi::Trace::open(path);
+}
+
 AVSValue __cdecl create_filter(AVSValue args, void* user, IScriptEnvironment* env) {
   const bool gpu = user != nullptr;
   const char* name = gpu ? "LavfiVk" : "Lavfi";
@@ -509,7 +558,7 @@ AVSValue __cdecl create_filter(AVSValue args, void* user, IScriptEnvironment* en
     for (int i = 0; i < args[0].ArraySize(); ++i) clips.push_back(args[0][i].AsClip());
     lavfi::Options opt = options(args[2], args[3], args[4], args[5], args[6], args[7]);
     if (gpu && !args[5].Defined()) opt.cache = 6;  // GPU memory
-    return create(clips, args[1].AsString(), gpu, opt, env);
+    return create(clips, args[1].AsString(), gpu, opt, log_file(args[8]), env);
   } catch (const Error& e) {
     const char* hint = "";
     if (!gpu && std::strstr(args[1].AsString(), "_vulkan"))
@@ -524,7 +573,8 @@ AVSValue __cdecl create_filter(AVSValue args, void* user, IScriptEnvironment* en
 
 AVSValue __cdecl create_source(AVSValue args, void* user, IScriptEnvironment* env) {
   try {
-    return create({}, args[0].AsString(), user != nullptr, options(args[1], args[2], AVSValue(), args[3], args[4], args[5]), env);
+    return create({}, args[0].AsString(), user != nullptr, options(args[1], args[2], AVSValue(), args[3], args[4], args[5]),
+                  log_file(args[6]), env);
   } catch (const Error& e) {
     env->ThrowError("%s: %s", user ? "LavfiVkSource" : "LavfiSource", env->SaveString(e.what()));
   }
@@ -543,11 +593,11 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
                                                                            const AVS_Linkage* const vectors) {
   AVS_linkage = vectors;
   env->CheckVersion(8);  // frame properties
-  env->AddFunction("Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f", create_filter, nullptr);
-  env->AddFunction("LavfiVk", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f", create_filter,
+  env->AddFunction("Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter, nullptr);
+  env->AddFunction("LavfiVk", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter,
                    const_cast<char*>("gpu"));
-  env->AddFunction("LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f", create_source, nullptr);
-  env->AddFunction("LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f", create_source, const_cast<char*>("gpu"));
+  env->AddFunction("LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, nullptr);
+  env->AddFunction("LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, const_cast<char*>("gpu"));
   env->AddFunction("LavfiVersion", "", version, nullptr);
   return "FFmpeg filter graphs for AviSynth+";
 }

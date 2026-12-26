@@ -9,6 +9,7 @@
 #pragma once
 
 #include "core/slice_pool.h"
+#include "core/trace.h"
 
 extern "C" {
 #include <libavfilter/avfilter.h>
@@ -92,6 +93,9 @@ class Engine {
   virtual ~Engine() = default;
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
+
+  Stats stats;                   // reset by whoever wants to know
+  std::string settings() const;  // for the log
 
  protected:
   Engine(std::string graph, int output, std::vector<Clip> clips, const Options& opt);

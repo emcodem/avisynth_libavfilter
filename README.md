@@ -19,8 +19,8 @@ clip.LavfiVk("bwdif_vulkan=1").CudaDownload()            # Vulkan filters, GPU t
 
 | Function | |
 |---|---|
-| `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration)` | |
-| `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration)` | |
+| `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)` | |
+| `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)` | |
 | `LavfiVk(...)`, `LavfiVkSource(...)` | the same arguments; the graph works on Vulkan frames |
 | `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
 
@@ -59,6 +59,8 @@ string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 **Audio** goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
 speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
 unless `aresample=48000` follows it.
+
+**Measuring.** `log="file"` writes one line per request with the time of each part; [PREFETCH.md](PREFETCH.md) explains it.
 
 ## Vulkan
 

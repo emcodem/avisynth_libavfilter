@@ -6,6 +6,7 @@ The reference is the FFmpeg the plugin was built with (deps/ffmpeg-src/bin). The
 another ffmpeg.exe, built with AviSynth support (default: the one in PATH).
 """
 import argparse, concurrent.futures as cf, os, pathlib, re, subprocess, sys, time
+import log_summary
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "tests" / "out"
@@ -106,6 +107,32 @@ def prop(name, script, expr, check):
     return None if lines and check([l for l in lines if l]) else f"{lines[:3]} {err}"
 
 
+def log(name):
+    """argument log=: every request is in it, with what the graph did"""
+    p = OUT / f"{name}.log"
+    p.unlink(missing_ok=True)
+    rc, got, err = avs(name, f'{src("yuv420p")}.Lavfi("hqdn3d", log="{p}").Trim(0, 9).Reverse()')
+    if rc or not p.exists():
+        return f"no log: {err}"
+    rows = log_summary.read(p)[1].get("1", [])
+    made = sum(r["made"] for r in rows)
+    return None if {r["n"] for r in rows} >= set(range(10)) and 9 <= made <= 11 else f"{len(rows)} requests, {made} made"
+
+
+def log_env(name):
+    p = OUT / f"{name}.log"
+    p.unlink(missing_ok=True)
+    avs(name, f'{src("yuv420p")}.Lavfi("hflip")', {"AVSLAVFI_LOG": str(p)})
+    return None if p.exists() and len(log_summary.read(p)[0]) == 2 else "not two filters in the log"
+
+
+def log_foreign(name):
+    p = OUT / f"{name}.txt"
+    p.write_text("precious")
+    r = error(name, f'{src("yuv420p")}.Lavfi("hflip", log="{p}")', "not a log of this plugin")
+    return r or (None if p.read_text() == "precious" else "the file was overwritten")
+
+
 rev = lambda w: w[::-1]
 shuffle = ".SelectEvery(10, 7, 2, 9, 0, 1)"
 shuffled = lambda w: [w[b + o] for b in range(0, N, 10) for o in (7, 2, 9, 0, 1)]
@@ -150,6 +177,9 @@ CASES = {
     "preroll_reverse": lambda n: same(n, "gblur", args=", cache=1, preroll=2", post=".Reverse()", pick=rev),
     "preroll_temporal": lambda n: same(n, "yadif", args=", cache=2, preroll=4", post=shuffle, pick=shuffled),
     "prefetch": lambda n: same(n, "hqdn3d", post=".TemporalSoften(2, 0, 0).Prefetch(4)"),
+    "log": log,
+    "log_env": log_env,
+    "log_foreign": log_foreign,
     # memory that FFmpeg cannot read in place
     "crop_unaligned": lambda n: avs_pair(n, '.Crop(6, 2, -10, -4, align=false)', "gblur=sigma=2", "crop=304:234:6:2,"),
     "audio_kept": lambda n: audio(n),

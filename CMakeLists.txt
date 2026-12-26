@@ -10,6 +10,7 @@ if(NOT VULKAN_INCLUDE_DIR)
 endif()
 
 add_library(lavfi_core STATIC src/core/engine.cpp src/core/engine.h src/core/lookback.cpp src/core/lookback.h
+  src/core/trace.cpp src/core/trace.h
   src/gpu/mvtools_gpu.cpp src/gpu/mvtools_gpu.h src/gpu/vulkan.cpp src/gpu/vulkan.h)
 target_include_directories(lavfi_core PUBLIC src)
 target_include_directories(lavfi_core SYSTEM PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -23,6 +24,7 @@ target_link_libraries(avslavfi PRIVATE lavfi_core)
 foreach(t lavfi_core avslavfi)
   target_compile_features(${t} PUBLIC cxx_std_17)
   target_compile_options(${t} PRIVATE /W4 /utf-8 /EHsc)
+  target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)  # getenv
   # static C++ runtime: a host's own old MSVCP140.dll cannot get in the way (see avisynth_mxfsource)
   set_property(TARGET ${t} PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
 endforeach()

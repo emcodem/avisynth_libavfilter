@@ -230,7 +230,14 @@ AVRational Engine::start_for(int64_t wanted, AVRational rate) const {
   return t.num > 0 ? t : AVRational{0, 1};
 }
 
+std::string Engine::settings() const {
+  return "cache=" + std::to_string(opt_.cache) + " threads=" + std::to_string(pool_->threads()) + " restarts " +
+         (late_start_ ? std::to_string(av_q2d(back_)) + " s before the wanted place" : "from the start") + ": " + desc_;
+}
+
 void Engine::open(AVRational start) {
+  const Timer timer(stats.open);
+  ++stats.opens;
   graph_.reset();
   pads_.clear();
   sink_ = nullptr;
@@ -395,7 +402,10 @@ void Engine::feed(void* host) {
     int64_t n = 1;
     if (best->video) {
       const VideoInput& in = *clips_[best->clip].video;
-      f = in.get(best->next, host);
+      {
+        const Timer timer(stats.input);
+        f = in.get(best->next, host);
+      }
       f->duration = 1;
       f->sample_aspect_ratio = in.sar;
       f->colorspace = in.matrix;
@@ -415,11 +425,13 @@ void Engine::feed(void* host) {
       else
         av_channel_layout_default(&f->ch_layout, in.channels);
       if (av_frame_get_buffer(f.get(), 0) < 0) throw Error("out of memory");
+      const Timer timer(stats.input);
       in.get(f->data[0], best->next, static_cast<int>(n), host);
     }
     f->pts = best->next;
     f->time_base = av_inv_q(pad_rate(*best));
     best->next += n;
+    ++stats.fed;
     r = av_buffersrc_add_frame(best->src, f.get());
   }
   if (r == AVERROR_EOF)
@@ -433,7 +445,10 @@ FramePtr Engine::pull(void* host) {
   if (!f) throw Error("out of memory");
   while (!ended_) {
     const int r = av_buffersink_get_frame(sink_, f.get());
-    if (r >= 0) return f;
+    if (r >= 0) {
+      ++stats.made;
+      return f;
+    }
     if (r == AVERROR_EOF)
       ended_ = true;
     else if (r == AVERROR(EAGAIN))

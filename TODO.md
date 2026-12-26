@@ -41,14 +41,7 @@ Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
 
 ## Prefetch gains almost nothing
 
-The output is right (4, 8, 24 threads), but 4 `Lavfi` in a row take as long as without Prefetch (`tests\prefetch.py`,
-measured on 2026-12-25 on a busy machine: repeat it on an idle one). The filter is `MT_SERIALIZED`; probable reason: the
-lock is held while the input frames are fetched, so the last `Lavfi` blocks everything before it.
-
-1. Proposed first, small: fetch the input frames before the lock is taken (`GetFrame` in `src/avs/plugin.cpp`; the plugin
-   has a mutex of its own in `VideoStream::get`). Then chains can overlap, with every filter.
-2. Then decide, after measuring: several graphs per filter for graphs with a known look-back (`src/core/lookback.cpp`) or
-   `preroll`. Speeds up a single slow filter too, needs more memory.
+Cause, measurements and plan: [PREFETCH.md](PREFETCH.md).
 
 ## Seeking
 
@@ -73,7 +66,8 @@ Windows only so far. To do:
 ## Scope sample (`samples/LavfiScope.avsi`)
 
 UHD 50p HLG on an idle machine: 46 fps with the Vulkan shader, 16 with the CPU filters (`signalstats` 30 ms, vectorscope 11,
-waveform 4, rest 3 per frame). For real time: picture, text and lines on the GPU too, or point 1 of Prefetch.
+waveform 4, rest 3 per frame). For real time: picture, text and lines on the GPU too, or several graphs per
+filter (PREFETCH.md: nearly all the work is in one graph).
 
 ## Later
 

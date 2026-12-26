@@ -1,0 +1,125 @@
+# Prefetch
+
+Goal: scripts with `Lavfi` use the whole machine under `Prefetch(n)`, with the same pictures as without it.
+
+## How it works now
+
+- The filter is `MT_SERIALIZED`. AviSynth+ (3.7.5, `MTGuard::GetFrame`) then holds a lock during our whole `GetFrame`,
+  the fetching of the input frames included. The last `Lavfi` of a script therefore blocks everything before it.
+- An engine (`src/core/engine.h`) runs one FFmpeg graph, forwards only, one call at a time. `VideoStream` and
+  `AudioStream` in `src/avs/plugin.cpp` have locks of their own for it.
+- The last `cache` output frames are kept (16, `LavfiVk` 6). A request for an older one makes a new graph: from just before
+  the frame if the look-back is known, otherwise from frame 0.
+- `Prefetch(n)` works on up to 2n frames ahead (its third argument). Requests can arrive in any order.
+- Graphs are made one at a time in the whole process (`LogCapture` in `engine.cpp`): restarts of several filters wait for
+  each other.
+
+## Measuring
+
+`log="file"` on any function of the plugin writes one line per request. The environment variable `AVSLAVFI_LOG=file` does
+the same for every filter of the process, for scripts that hide their `Lavfi` calls in functions. Filters that name the
+same file share it. An existing file is only overwritten if it is such a log.
+
+`python tests\log_summary.py file.log` sums it up. Columns (times in microseconds):
+
+| Column | |
+|---|---|
+| `filter` | number; the lines `# filter N:` say which graph, cache, threads and restart point |
+| `kind` | `V` picture, `A` sound, `R` picture mvtools dropped and wants again |
+| `n` | frame, or first sample |
+| `thread`, `start` | who asked, and when |
+| `wait` | for our own lock. The wait for AviSynth's lock (`MT_SERIALIZED`) is before `start` and not visible |
+| `input` | fetching input frames, with all filters before this one |
+| `open` | making graphs |
+| `graph` | the rest of the engine: FFmpeg's filters |
+| `output` | copying to the AviSynth frame |
+| `made`, `fed` | frames that came out of / went into the graph; 0 made: it was in the cache |
+| `opens` | graphs made: restarts |
+
+`python tests\prefetch.py` runs the cases below and prints time, CPU time, cores used, and the sums of each filter.
+`--md5` compares the pictures instead. `--plugin` takes another build. Times need an idle machine. Restarts, extra frames
+and the share of time a lock is held hardly depend on the load.
+
+## Baseline, 2026-12-26
+
+4060 box (i5-13600K, 14 cores, idle), 200 frames 1080p, best of 3. "Now" is the code as it is. "Naive" only reports
+`MT_NICE_FILTER` instead of `MT_SERIALIZED`. Starting the host takes 0.23 s of every time.
+
+| Case (`tests\prefetch.py`) | none | now, 8 | now, 20 | naive, 8 | naive, 20 |
+|---|---|---|---|---|---|
+| `single`: gblur, 1 thread | 1.38 s | 1.39 | 1.53 | 1.61 | 1.67 |
+| `single_mt`: gblur, 16 threads | 1.22 | 1.08 | 1.22 | 1.21 | 1.22 |
+| `chain4`: 4 gblur, 1 thread each | 5.25 | 5.18 | 5.90 | 5.72 | 6.69 |
+| `chain4_mt`: 4 gblur, 16 threads each | 4.65 | 4.98 | 4.91 | 4.69 | 4.90 |
+| `chain4_temporal`: 4 hqdn3d | 6.71 | 6.63 | **65.10** | 9.05 | **56.97** |
+| `avs_only`: slow AviSynth filters | 4.18 | 0.81 | 0.90 | 0.79 | 0.88 |
+| `between_avs`: the same with a gblur in the middle | 4.75 | 3.91 | 3.98 | 3.77 | 3.75 |
+| `between_avs_temporal`: with hqdn3d | 5.14 | 3.59 | 3.96 | 4.31 | 3.51 |
+| `vulkan`: avgblur_vulkan, hwdownload | 1.23 | 1.36 | 1.35 | 1.41 | 1.31 |
+
+1. **The lock**: the last `Lavfi` of a chain holds its lock 100% of the time, about 19 of 25 ms per frame waiting for
+   input (`chain4`, 8). The script uses 1.0 cores. One `Lavfi` stops AviSynth's own filters too.
+2. **Order**: requests come up to 40 frames out of order, the cache holds 16 (6). A frame that has dropped out means a new
+   graph. If that has to start at frame 0, it is a disaster: `chain4_temporal` with 20 threads made 2988 frames for 200 in its
+   last filter. `vulkan` made about 70 graphs. The numbers depend on chance and differ between runs.
+3. **`MT_NICE_FILTER` alone** cures neither.
+4. **Slice threads are a poor deal for gblur**: 16 threads take 3 times the CPU time (`chain4_mt` 15.3 s, `chain4` 5.2 s) and
+   gain 11%.
+5. The copy to the AviSynth frame is 0.2 to 0.5 ms, under the lock as well.
+
+The naive variant gave the same pictures (`--md5` on the main PC: `copy`, `single`, `chain4`, `between_avs`, `vulkan` with 8 and
+24). The other cases were not compared.
+
+### Several graphs, tried with a script
+
+K times `Lavfi` on `SelectEvery(K, i)`, joined with `Interleave`, `Prefetch(14)` (K = 1: without). Same pictures in every case.
+
+| | K = 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| gblur, 1 thread per graph | 1.41 s | 0.78 | 0.65 | 0.61 |
+| gblur, 4 threads | 1.18 | 0.65 | 0.57 | 0.64 |
+| gblur, 16 threads | 1.19 | 0.81 | 0.76 | 0.81 |
+| avgblur_vulkan | 1.19 | 1.03 | 0.90 | 1.03 |
+
+Four graphs give nearly everything. Each graph saw only every Kth frame: a filter that looks at one picture only does not
+need its frames in a row, so a graph can jump ahead without being made again. A new graph costs 1 to 2 ms with these
+filters (`libplacebo`: about 180 ms).
+
+## Strategy
+
+**What is allowed comes from knowledge, how much is used comes from measuring.** A wrong guess about speed costs time; a wrong
+guess about look-back gives wrong pictures.
+
+| Class | Known by | Prefetch |
+|---|---|---|
+| A: looks at the current picture only | table in `lookback.cpp`, look-back 0 | pool of graphs, any graph takes any frame |
+| B: short known look-back (`yadif`, `tmix`, ...) | same table, look-back > 0 | pool, each graph gets a block of consecutive frames, so that the look-back is paid once per block |
+| C: everything else (`hqdn3d`, unknown filters, expressions with `n`, `setpts`, `select`, ...) | default | one graph, strictly in order, never restarted by Prefetch; gains by overlapping with the filters before and after it |
+
+- **Probing cannot put a chain into A or B.** Comparing a graph that starts late with one from frame 0 can prove a dependence,
+  never its absence: hqdn3d on a still picture, or a scene detector without a cut, look independent. It also costs time at
+  every opening of a script. It is the right tool for us, to extend the table (`tests\run_tests.py` checks each entry so).
+- **Measuring at run time decides the size of the pool**: time per frame, how often requests wait for a graph.
+- **Graphs are made when requests first overlap, then kept.** The plugin cannot see whether a script has a `Prefetch`; making
+  them on opening would cost memory in every script without one. If a first graph took long to make (`libplacebo`), the others can be
+  made in the background at that moment.
+- **`preroll=N` alone does not switch the pool on**: the user has accepted differences after jumps, but a run from start to end
+  is exact today, and would no longer be.
+
+Parameter for the user: `graphs`. Not given: automatic by class. `graphs=1`: one graph. `graphs=N`: at most N; for class C only
+together with `preroll=M`, meaning "M frames before are enough" (`LavfiScope` would use this).
+
+## Plan
+
+- [ ] 1. In order, for every class: `MT_NICE_FILTER`; requests register on arrival and the lowest one goes first; a frame made
+      but not asked for yet stays longer than `cache`, up to a limit. Ends the restarts.
+- [ ] 2. Overlap, for every class: input frames fetched before the lock, output copied after it. The engine guesses the input
+      frames from the rates and from how far the inputs ran ahead; `feed()` still fetches what is missing.
+- [ ] 3. Pool for class A, jumps ahead inside a graph. To check: every filter of the table with jumping times, against a run
+      from the start.
+- [ ] 4. Pool for class B with blocks. `graphs`, and class C with `preroll`.
+- [ ] 5. Threads per graph: fewer when several graphs run.
+- [ ] 6. Audio as before, without loss. Vulkan: a small pool (GPU memory).
+
+Done when, at any thread count: no restarts in a run from start to end, `extra` is 0, same pictures; `chain4_temporal` is limited by
+its slowest filter (about 2 s instead of 65); `between_avs` comes near its `Lavfi` alone (1.4 s), with the pool near `avs_only`.
