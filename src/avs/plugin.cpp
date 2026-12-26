@@ -19,12 +19,16 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 const AVS_Linkage* AVS_linkage = nullptr;
@@ -153,8 +157,47 @@ FramePtr wrap(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AV
   return f;
 }
 
-FramePtr to_ffmpeg(const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n, IScriptEnvironment* env) {
-  const PVideoFrame src = clip->GetFrame(n, env);
+// Input frames that were fetched before it was the turn of their request.
+class ReadyFrames {
+ public:
+  using Key = std::pair<size_t, int64_t>;  // clip, frame
+  void add(const Key& k, const PVideoFrame& f) {
+    std::lock_guard<std::mutex> l(m_);
+    frames_.emplace(k, f);
+  }
+  void remove(const Key& k) {
+    PVideoFrame last;  // freed after the lock
+    std::lock_guard<std::mutex> l(m_);
+    const auto it = frames_.find(k);
+    if (it == frames_.end()) return;
+    last = it->second;
+    frames_.erase(it);
+  }
+  PVideoFrame find(const Key& k) {
+    std::lock_guard<std::mutex> l(m_);
+    const auto it = frames_.find(k);
+    return it == frames_.end() ? PVideoFrame() : it->second;
+  }
+
+ private:
+  std::mutex m_;
+  std::multimap<Key, PVideoFrame> frames_;  // (two requests can bring the same one)
+};
+
+// the `host` of the engines
+struct Host {
+  IScriptEnvironment* env;
+  ReadyFrames* ready = nullptr;
+
+  PVideoFrame frame(size_t index, const PClip& clip, int64_t n) const {
+    if (ready)
+      if (PVideoFrame f = ready->find({index, n})) return f;
+    return clip->GetFrame(static_cast<int>(n), env);
+  }
+};
+
+FramePtr to_ffmpeg(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
+                   IScriptEnvironment* env) {
   lavfi::TokenHeader h;
   if (is_token(src, vi, h))
     throw Error("an input clip has GPU token frames: use LavfiVk, or put CudaDownload() in front of Lavfi");
@@ -224,8 +267,7 @@ class VulkanReader {
   VulkanReader(std::shared_ptr<lavfi::VulkanDevice> dev, AVPixelFormat fmt, int width, int height)
       : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height),
         frames(dev_->frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
-  FramePtr read(const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
-    const PVideoFrame src = clip->GetFrame(n, env);
+  FramePtr read(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
     lavfi::TokenHeader h;
     if (!is_token(src, vi, h)) return lavfi::VulkanDevice::upload(frames.get(), wrap(src, clip, vi, fmt_, n, env).get());
     std::unique_lock<std::mutex> l(m_);
@@ -248,7 +290,7 @@ class VulkanReader {
 };
 
 // used: false when the graph reads no video; then only the duration counts
-lavfi::VideoInput video_input(const PClip& clip, bool used, const std::shared_ptr<lavfi::VulkanDevice>& vulkan,
+lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const std::shared_ptr<lavfi::VulkanDevice>& vulkan,
                               IScriptEnvironment* env) {
   const VideoInfo vi = clip->GetVideoInfo();
   lavfi::VideoInput in;
@@ -279,13 +321,15 @@ lavfi::VideoInput video_input(const PClip& clip, bool used, const std::shared_pt
     auto reader = std::make_shared<VulkanReader>(vulkan, in.format, in.width, in.height);
     in.format = AV_PIX_FMT_VULKAN;
     in.hw_frames = reader->frames;
-    in.get = [clip, vi, reader](int64_t n, void* host) {
-      return reader->read(clip, vi, static_cast<int>(n), static_cast<IScriptEnvironment*>(host));
+    in.get = [clip, index, vi, reader](int64_t n, void* host) {
+      const auto& h = *static_cast<Host*>(host);
+      return reader->read(h.frame(index, clip, n), clip, vi, static_cast<int>(n), h.env);
     };
     return in;
   }
-  in.get = [clip, vi, fmt = in.format](int64_t n, void* host) {
-    return to_ffmpeg(clip, vi, fmt, static_cast<int>(n), static_cast<IScriptEnvironment*>(host));
+  in.get = [clip, index, vi, fmt = in.format](int64_t n, void* host) {
+    const auto& h = *static_cast<Host*>(host);
+    return to_ffmpeg(h.frame(index, clip, n), clip, vi, fmt, static_cast<int>(n), h.env);
   };
   return in;
 }
@@ -305,7 +349,7 @@ lavfi::AudioInput audio_input(const PClip& clip) {
   for (const SampleFormat& f : kSampleFormats)
     if (vi.SampleType() == f.avs) in.format = f.av;
   in.get = [clip, packed24, channels = in.channels](void* dst, int64_t start, int count, void* host) {
-    auto* env = static_cast<IScriptEnvironment*>(host);
+    IScriptEnvironment* env = static_cast<Host*>(host)->env;
     clip->GetAudio(dst, start, count, env);
     if (!packed24) return;
     const auto* s = static_cast<const uint8_t*>(dst);
@@ -335,63 +379,183 @@ struct AudioStream {
   Log log;
 
   void get(void* buf, int64_t start, int64_t count, IScriptEnvironment* env) {
-    lavfi::Trace::Request r{'A', start, Clock::now(), {}, {}, {}};
+    lavfi::Trace::Request r{'A', start, Clock::now(), {}, {}, {}, {}};
+    r.fetched = r.arrived;
     std::lock_guard<std::mutex> l(m);
     r.locked = Clock::now();
     engine->stats = {};
-    engine->get(buf, start, count, env);
+    Host host{env};
+    engine->get(buf, start, count, &host);
     r.made = r.done = Clock::now();
     log.add(r, engine->stats);
   }
 };
-struct VideoStream {
-  std::mutex m;
-  std::unique_ptr<lavfi::VideoEngine> engine;
-  // output on the GPU: token frames
-  std::unique_ptr<lavfi::TokenExchange> exchange;
-  unsigned long long producer = 0;
+
+// Requests of several threads (Prefetch) come at the same time and not in order, but a graph only runs forwards. So the
+// lowest frame that somebody waits for goes first; it counts from its arrival, while its input frames are still being
+// fetched. Only the engine itself runs alone: fetching before it and copying after it overlap with other requests.
+//
+// No deadlock: whoever is waited for here is busy with filters before this one, never with this one or those after it.
+class VideoStream {
+ public:
+  explicit VideoStream(std::unique_ptr<lavfi::VideoEngine> e) : engine_(std::move(e)), plan_(engine_->plan()) {}
+  ~VideoStream() {
+    if (producer_) lavfi::MvtoolsGpu::get().producer_unregister(producer_);  // no regenerate() runs after this
+  }
+  VideoStream(const VideoStream&) = delete;
+  VideoStream& operator=(const VideoStream&) = delete;
+
   Log log;
 
-  ~VideoStream() {
-    if (producer) lavfi::MvtoolsGpu::get().producer_unregister(producer);  // no regenerate() runs after this
-  }
-  AVPixelFormat format() const { return exchange ? engine->sw_format() : engine->format(); }
+  const lavfi::VideoEngine& engine() const { return *engine_; }
+  AVPixelFormat format() const { return exchange_ ? engine_->sw_format() : engine_->format(); }
+  // output on the GPU: token frames
   void share(std::shared_ptr<lavfi::VulkanDevice> dev) {
-    exchange = lavfi::TokenExchange::create(std::move(dev), engine->sw_format(), engine->width(), engine->height());
-    producer = lavfi::MvtoolsGpu::get().producer_register(regenerate, this);
+    exchange_ = lavfi::TokenExchange::create(std::move(dev), engine_->sw_format(), engine_->width(), engine_->height());
+    producer_ = lavfi::MvtoolsGpu::get().producer_register(regenerate, this);
   }
+  void use_clips(std::vector<PClip> clips) { clips_ = std::move(clips); }  // of the engine's inputs, to fetch ahead
+
   PVideoFrame get(int n, const VideoInfo& vi, IScriptEnvironment* env) {
-    lavfi::Trace::Request r{'V', n, Clock::now(), {}, {}, {}};
-    std::lock_guard<std::mutex> l(m);
+    lavfi::Trace::Request r{'V', n, Clock::now(), {}, {}, {}, {}};
+    Turn turn(*this, n);
+    const Fetched fetched(*this, turn.wanted, env);
+    r.fetched = Clock::now();
+    turn.wait();
     r.locked = Clock::now();
-    engine->stats = {};
-    const AVFrame* f = engine->get(n, env);
-    r.made = Clock::now();
     lavfi::TokenHeader h;
-    if (exchange) h = exchange->to_token(f, producer, n);
-    PVideoFrame out = to_avs(f, vi, exchange ? &h : nullptr, env);
+    const FramePtr f = run(n, env, exchange_ ? &h : nullptr);
+    const lavfi::Stats stats = engine_->stats;
+    r.made = Clock::now();
+    turn.end();
+    PVideoFrame out = to_avs(f.get(), vi, exchange_ ? &h : nullptr, env);
     r.done = Clock::now();
-    log.add(r, engine->stats);
+    log.add(r, stats);
     return out;
   }
+
+ private:
+  // a request's place in the queue
+  class Turn {
+   public:
+    // urgent: does not wait for lower frames
+    Turn(VideoStream& s, int64_t n, bool urgent = false) : s_(s), n_(n), urgent_(urgent) {
+      std::lock_guard<std::mutex> l(s_.m_);
+      if (!urgent_) at_ = s_.waiting_.insert(n_);
+      s_.overlap_ = std::max(s_.overlap_, s_.waiting_.size());
+      wanted = s_.plan_.wanted(n_);
+    }
+    ~Turn() { end(); }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+
+    void wait() {
+      std::unique_lock<std::mutex> l(s_.m_);
+      s_.next_.wait(l, [this] {
+        return !s_.busy_ && (urgent_ || n_ == *s_.waiting_.begin() || (n_ >= s_.plan_.first && n_ <= s_.plan_.last));
+      });
+      s_.busy_ = has_turn_ = true;
+      s_.engine_->keep_unused(s_.unused_frames());
+    }
+    void end() {
+      if (ended_) return;
+      ended_ = true;
+      {
+        std::lock_guard<std::mutex> l(s_.m_);
+        if (!urgent_) s_.waiting_.erase(at_);
+        if (has_turn_) {
+          s_.plan_ = s_.engine_->plan();
+          s_.busy_ = false;
+        }
+      }
+      s_.next_.notify_all();
+    }
+
+    std::vector<ReadyFrames::Key> wanted;  // input frames to fetch before
+
+   private:
+    VideoStream& s_;
+    const int64_t n_;
+    const bool urgent_;
+    bool has_turn_ = false, ended_ = false;
+    std::multiset<int64_t>::iterator at_;
+  };
+
+  // input frames, there for the engine as long as the request runs
+  class Fetched {
+   public:
+    Fetched(VideoStream& s, const std::vector<ReadyFrames::Key>& wanted, IScriptEnvironment* env) : s_(s) {
+      keys_.reserve(wanted.size());
+      try {
+        for (const ReadyFrames::Key& k : wanted) {
+          if (k.first >= s_.clips_.size()) continue;
+          s_.ready_.add(k, s_.clips_[k.first]->GetFrame(static_cast<int>(k.second), env));
+          keys_.push_back(k);
+        }
+      } catch (...) {  // only a guess: if the graph does want that frame, the error comes again
+      }
+    }
+    ~Fetched() {
+      for (const ReadyFrames::Key& k : keys_) s_.ready_.remove(k);
+    }
+    Fetched(const Fetched&) = delete;
+    Fetched& operator=(const Fetched&) = delete;
+
+   private:
+    VideoStream& s_;
+    std::vector<ReadyFrames::Key> keys_;
+  };
+
+  // only for the one whose turn it is
+  FramePtr run(int64_t n, IScriptEnvironment* env, lavfi::TokenHeader* token) {
+    Host host{env, &ready_};
+    engine_->stats = {};
+    const AVFrame* f = engine_->get(n, &host);
+    if (token) *token = exchange_->to_token(f, producer_, static_cast<int>(n));
+    FramePtr ref(av_frame_clone(f));  // stays when the engine drops the frame
+    if (!ref) throw Error("out of memory");
+    return ref;
+  }
+
+  // Frames to keep until somebody asks for them. Prefetch works on twice as many frames as it has threads; without it
+  // there is one request at a time, and nothing is kept.
+  int64_t unused_frames() const {
+    if (overlap_ < 2) return 0;
+    const int64_t most = (exchange_ || engine_->format() == AV_PIX_FMT_VULKAN ? int64_t{256} : int64_t{1024}) << 20;
+    const int bytes = av_image_get_buffer_size(format(), engine_->width(), engine_->height(), 1);
+    return std::min(static_cast<int64_t>(overlap_) * 2, most / std::max(bytes, 1));
+  }
+
   // mvtools dropped the picture of a token and wants it again
   static int regenerate(void* user, int n, void* env, lavfi::TokenHeader* out) {
     try {
-      auto* s = static_cast<VideoStream*>(user);
-      lavfi::Trace::Request r{'R', n, Clock::now(), {}, {}, {}};
-      std::lock_guard<std::mutex> l(s->m);
+      auto& s = *static_cast<VideoStream*>(user);
+      lavfi::Trace::Request r{'R', n, Clock::now(), {}, {}, {}, {}};
+      r.fetched = r.arrived;
+      Turn turn(s, n, true);  // (mvtools may hold locks of its own here: do not wait for more than needed)
+      turn.wait();
       r.locked = Clock::now();
-      s->engine->stats = {};
-      const AVFrame* f = s->engine->get(n, env);
-      r.made = Clock::now();
-      *out = s->exchange->to_token(f, s->producer, n);
-      r.done = Clock::now();
-      s->log.add(r, s->engine->stats);
+      s.run(n, static_cast<IScriptEnvironment*>(env), out);
+      r.made = r.done = Clock::now();
+      s.log.add(r, s.engine_->stats);
       return 0;
     } catch (...) {
       return -2;
     }
   }
+
+  const std::unique_ptr<lavfi::VideoEngine> engine_;
+  std::unique_ptr<lavfi::TokenExchange> exchange_;
+  unsigned long long producer_ = 0;
+  std::vector<PClip> clips_;
+  ReadyFrames ready_;
+
+  std::mutex m_;  // for the rest; not held while the engine runs
+  std::condition_variable next_;
+  bool busy_ = false;                 // somebody has the engine
+  std::multiset<int64_t> waiting_;    // frames asked for and not made yet
+  size_t overlap_ = 0;                // most requests at a time so far
+  lavfi::Plan plan_;                  // of the engine, after its last run
 };
 
 class Lavfi : public IClip {
@@ -401,7 +565,7 @@ class Lavfi : public IClip {
       : source_(std::move(source)), video_(std::move(video)), audio_(std::move(audio)) {
     if (source_) vi_ = source_->GetVideoInfo();
     if (video_) {
-      const lavfi::VideoEngine& e = *video_->engine;
+      const lavfi::VideoEngine& e = video_->engine();
       same_frames_ = source_ && vi_.num_frames == e.frames();
       vi_.width = e.width();
       vi_.height = e.height();
@@ -447,7 +611,7 @@ class Lavfi : public IClip {
     }
   }
   bool __stdcall GetParity(int n) override { return source_ && source_->GetParity(!video_ || same_frames_ ? n : 0); }
-  int __stdcall SetCacheHints(int hint, int) override { return hint == CACHE_GET_MTMODE ? MT_SERIALIZED : 0; }
+  int __stdcall SetCacheHints(int hint, int) override { return hint == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
   const VideoInfo& __stdcall GetVideoInfo() override { return vi_; }
 
  private:
@@ -461,8 +625,8 @@ class Lavfi : public IClip {
 // on_gpu: the graph's video inputs and outputs are Vulkan frames
 AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu, lavfi::Options opt,
                 const std::shared_ptr<lavfi::Trace>& trace, IScriptEnvironment* env) {
-  const auto start_log = [&](auto& stream, const char* what) {
-    if (trace) stream.log = {trace, trace->add_filter(what + stream.engine->settings())};
+  const auto start_log = [&](auto& stream, const std::string& what) {
+    if (trace) stream.log = {trace, trace->add_filter(what)};
   };
   std::shared_ptr<lavfi::VulkanDevice> vulkan;
   if (on_gpu) vulkan = lavfi::VulkanDevice::get();
@@ -476,7 +640,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
   for (const PClip& c : clips) {
     const VideoInfo& vi = c->GetVideoInfo();
     lavfi::Clip in;
-    if (vi.HasVideo() && vi.num_frames > 0) in.video = video_input(c, shape.reads_video, vulkan, env);
+    if (vi.HasVideo() && vi.num_frames > 0) in.video = video_input(c, inputs.size(), shape.reads_video, vulkan, env);
     if (vi.HasAudio() && vi.num_audio_samples > 0) in.audio = audio_input(c);
     inputs.push_back(std::move(in));
   }
@@ -487,20 +651,21 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
   std::vector<AVSampleFormat> sample_formats;
   for (const SampleFormat& f : kSampleFormats) sample_formats.push_back(f.av);
 
+  Host host{env};
   std::vector<std::shared_ptr<VideoStream>> video;
   std::vector<std::shared_ptr<AudioStream>> audio;
   for (size_t i = 0; i < types.size(); ++i)
     if (types[i] == AVMEDIA_TYPE_VIDEO) {
-      video.push_back(std::make_shared<VideoStream>());
-      video.back()->engine =
-          std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, env);
-      if (video.back()->engine->format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
-      start_log(*video.back(), "video, ");
+      video.push_back(std::make_shared<VideoStream>(
+          std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, &host)));
+      if (video.back()->engine().format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
+      video.back()->use_clips(clips);
+      start_log(*video.back(), "video, " + video.back()->engine().settings());
     }
   if (opt.frames > 0 && !opt.duration.den) {  // for the sound: as long as the picture
     AVRational fps{0, 1};
     if (!video.empty())
-      fps = video[0]->engine->fps();
+      fps = video[0]->engine().fps();
     else if (!inputs.empty() && inputs[0].video)
       fps = inputs[0].video->fps;
     else if (!types.empty())
@@ -511,8 +676,8 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
     if (types[i] == AVMEDIA_TYPE_AUDIO) {
       audio.push_back(std::make_shared<AudioStream>());
       audio.back()->engine =
-          std::make_unique<lavfi::AudioEngine>(graph, static_cast<int>(i), inputs, sample_formats, opt, env);
-      start_log(*audio.back(), "audio, ");
+          std::make_unique<lavfi::AudioEngine>(graph, static_cast<int>(i), inputs, sample_formats, opt, &host);
+      start_log(*audio.back(), "audio, " + audio.back()->engine->settings());
     }
   if (types.empty()) throw Error("the graph has no open output");
 

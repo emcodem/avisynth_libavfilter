@@ -27,6 +27,7 @@ extern "C" {
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lavfi {
@@ -122,7 +123,6 @@ class Engine {
   };
   std::unique_ptr<AVFilterGraph, GraphDeleter> graph_;
 
- private:
   struct Pad {  // an open input of the graph
     size_t clip;
     bool video;
@@ -130,9 +130,12 @@ class Engine {
     int64_t next;  // input frame / sample to feed next
     bool eof;
   };
-  void feed(void* host);
+  const std::vector<Pad>& pads() const { return pads_; }
   AVRational pad_rate(const Pad& p) const;
   int64_t pad_length(const Pad& p) const;
+
+ private:
+  void feed(void* host);
   bool same_rates() const;
   void check_length_known() const;
 
@@ -140,6 +143,22 @@ class Engine {
   int output_;
   std::vector<Clip> clips_;
   std::vector<Pad> pads_;
+};
+
+// What an engine has and which input frames it will want next, for deciding things without the engine.
+struct Plan {
+  struct Input {
+    size_t clip;
+    AVRational rate;
+    int64_t length;
+    int64_t ahead;  // how far the input was ahead of the output, in input frames
+  };
+  AVRational fps{25, 1};
+  int64_t first = 0, last = -1;  // output frames that are kept
+  std::vector<Input> inputs;
+
+  // The input frames that output frame n probably adds to those of frame n - 1 (clip, frame). A guess.
+  std::vector<std::pair<size_t, int64_t>> wanted(int64_t n) const;
 };
 
 class VideoEngine : public Engine {
@@ -156,6 +175,10 @@ class VideoEngine : public Engine {
   int64_t frames() const { return frames_; }
   // Output frame n; valid until the next call. After the graph's end its last frame is repeated.
   const AVFrame* get(int64_t n, void* host);
+  Plan plan() const;
+  // So many frames more than the cache holds are kept as long as nobody has asked for the oldest: with several threads
+  // the requests do not come in order.
+  void keep_unused(int64_t frames) { keep_unused_ = frames; }
 
  private:
   void set_sink_formats(AVFilterContext* sink) override;
@@ -171,11 +194,14 @@ class VideoEngine : public Engine {
   int64_t frames_ = 0;
   int64_t first_index_ = 0;  // what the time of output frame 0 says its number is (tblend: 1)
   int64_t next_ = 0;         // number of the frame pull() gives next
+  int64_t valid_from_ = 0;   // frames before this one lack what the filters look back to (graph that started late)
   struct Cached {
     int64_t n;
     FramePtr frame;
+    bool used = false;
   };
   std::deque<Cached> cache_;  // consecutive numbers, the newest last
+  int64_t keep_unused_ = 0;
 };
 
 class AudioEngine : public Engine {

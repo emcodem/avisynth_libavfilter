@@ -119,6 +119,24 @@ def log(name):
     return None if {r["n"] for r in rows} >= set(range(10)) and 9 <= made <= 11 else f"{len(rows)} requests, {made} made"
 
 
+def threaded(name, script, threads=(4, 24), restarts=None, env=None):
+    """the same frames with Prefetch as without; {pf} in the script: another Prefetch inside. restarts: allowed ones"""
+    rc, want, err = avs(name, script.replace("{pf}", ""), env)
+    if rc or not want:
+        return err
+    for t in threads:
+        p = OUT / f"{name}_{t}.log"
+        p.unlink(missing_ok=True)
+        rc, got, err = avs(f"{name}_{t}", script.replace("{pf}", f".Prefetch({t})") + f"\nPrefetch({t})",
+                           {**(env or {}), "AVSLAVFI_LOG": str(p)})
+        if rc or got != want:
+            d = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+            return f"Prefetch({t}): {len(got)} frames, expected {len(want)}; first difference: {d} {err}"
+        opens = sum(r["opens"] for rows in log_summary.read(p)[1].values() for r in rows if r["kind"] == "V")
+        if restarts is not None and opens > restarts:
+            return f"Prefetch({t}): {opens} restarts"
+
+
 def log_env(name):
     p = OUT / f"{name}.log"
     p.unlink(missing_ok=True)
@@ -170,6 +188,9 @@ CASES = {
     "trim_frames": lambda n: same(n, "trim=start_frame=5:end_frame=25", args=", frames=20"),
     # random access
     "reverse": lambda n: same(n, "hqdn3d", post=".Reverse()", pick=rev),
+    # (with the usual cache: frames that a graph makes only to warm up must not be used)
+    **{f"reverse_{g.split('=')[0]}": (lambda n, g=g: same(n, g, post=".Reverse()", pick=lambda w: rev(w + w[-1:] * (N - len(w)))))
+       for g in ("yadif", "bwdif=0", "tmix=frames=3", "atadenoise", "w3fdif=mode=frame", "tblend=average,yadif")},
     "reverse_small_cache": lambda n: same(n, "hqdn3d", args=", cache=1", post=".Reverse()", pick=rev),
     "trim_after": lambda n: same(n, "hqdn3d", post=".Trim(41, 0)", pick=lambda w: w[41:]),
     "shuffle": lambda n: same(n, "hqdn3d", args=", cache=2", post=shuffle, pick=shuffled),
@@ -177,6 +198,23 @@ CASES = {
     "preroll_reverse": lambda n: same(n, "gblur", args=", cache=1, preroll=2", post=".Reverse()", pick=rev),
     "preroll_temporal": lambda n: same(n, "yadif", args=", cache=2, preroll=4", post=shuffle, pick=shuffled),
     "prefetch": lambda n: same(n, "hqdn3d", post=".TemporalSoften(2, 0, 0).Prefetch(4)"),
+    # with Prefetch
+    "pf_chain": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d").Lavfi("yadif").Lavfi("gblur")', restarts=0),
+    "pf_small_cache": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d", cache=1)', restarts=0),
+    "pf_rates": lambda n: threaded(n, src("yuv420p") + '.Lavfi("yadif=1").Lavfi("fps=10").Lavfi("fps=50")', restarts=0),
+    "pf_select": lambda n: threaded(n, src("yuv420p") + """.Lavfi("select='not(mod(n,3))'", frames=20)""", restarts=0),
+    "pf_past_end": lambda n: threaded(n, src("yuv420p") + '.Lavfi("trim=end_frame=20", frames=50)', restarts=0),
+    "pf_sparse": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d").SelectEvery(3, 1)'),
+    "pf_shuffle": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d", cache=2)' + shuffle),
+    "pf_reverse": lambda n: threaded(n, src("yuv420p") + '.Lavfi("yadif", cache=2).Reverse()'),
+    "pf_neighbours": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d").TemporalSoften(3, 10, 10).Lavfi("hqdn3d")'),
+    "pf_inner": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d"){pf}.Lavfi("hqdn3d"){pf}.Lavfi("gblur")'),
+    "pf_branches": lambda n: threaded(n, f'a={src("yuv420p")}.Lavfi("hqdn3d")\nLavfi(a, a.Lavfi("hflip"), a.Lavfi("gblur").Lavfi("hqdn3d"), "[0:v][1:v][2:v]hstack=3")'),
+    "pf_outputs": lambda n: threaded(n, f'r={src("yuv420p")}.Lavfi("split[a][b];[a]hqdn3d[c];[b]hflip[d]")\nStackVertical(r[0], r[1])'),
+    "pf_bgr": lambda n: threaded(n, src("bgra") + '.Lavfi("hflip").Lavfi("vflip")'),
+    "pf_sound": lambda n: threaded(n, 'ColorBars(320, 240, "YV12").Trim(0, 60).Lavfi("volume=0.5").Lavfi("showwaves=s=320x100:r=30,format=yuv420p")'),
+    # an error in the middle of a filter before: it arrives, nothing hangs
+    "pf_error": lambda n: error(n, src("yuv420p") + """.Lavfi("scale=w='if(gte(t,1),160,320)':h=240:eval=frame").Lavfi("hqdn3d").Lavfi("gblur").Prefetch(8)""", "changed its frame size"),
     "log": log,
     "log_env": log_env,
     "log_foreign": log_foreign,
@@ -470,6 +508,9 @@ CASES.update({
     # pictures dropped by mvtools and made again, on both sides
     "vk_evicted": lambda n: vk(n, BLUR, 'v = a.CudaUpload().LavfiVk("{g}")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
                                env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
+    "pf_vk": lambda n: threaded(n, MV + src("yuv420p") + '.CudaUpload().LavfiVk("avgblur_vulkan").LavfiVk("hflip_vulkan").CudaDownload()', restarts=0),
+    "pf_vk_evicted": lambda n: threaded(n, MV + f'a={src("yuv420p")}\nv = a.CudaUpload().LavfiVk("avgblur_vulkan")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
+                                        env={"MVCUDA_CACHE_MB": "1"}),
     "vk_source": lambda n: None if (g := avs(n, MV + 'LavfiVkSource("color_vulkan=c=red:s=320x240:r=25,libplacebo=format=yuv420p", frames=9).CudaDownload()'))[1]
                  and len(g[1]) == 9 and len(set(g[1])) == 1 else g[2],
     "vk_props": lambda n: prop(n, MV + src("yuv420p") + '.propSet("_Matrix", 1).propSet("mine", 7).CudaUpload()\nLavfiVk("hflip_vulkan").CudaDownload()',

@@ -2,17 +2,19 @@
 
 Goal: scripts with `Lavfi` use the whole machine under `Prefetch(n)`, with the same pictures as without it.
 
-## How it works now
+## How it works
 
-- The filter is `MT_SERIALIZED`. AviSynth+ (3.7.5, `MTGuard::GetFrame`) then holds a lock during our whole `GetFrame`,
-  the fetching of the input frames included. The last `Lavfi` of a script therefore blocks everything before it.
-- An engine (`src/core/engine.h`) runs one FFmpeg graph, forwards only, one call at a time. `VideoStream` and
-  `AudioStream` in `src/avs/plugin.cpp` have locks of their own for it.
-- The last `cache` output frames are kept (16, `LavfiVk` 6). A request for an older one makes a new graph: from just before
-  the frame if the look-back is known, otherwise from frame 0.
+- An engine (`src/core/engine.h`) runs one FFmpeg graph, forwards only, one call at a time. The last `cache` output frames
+  are kept (16, `LavfiVk` 6). A request for an older one makes a new graph: from just before the frame if the look-back is
+  known, otherwise from frame 0.
 - `Prefetch(n)` works on up to 2n frames ahead (its third argument). Requests can arrive in any order.
-- Graphs are made one at a time in the whole process (`LogCapture` in `engine.cpp`): restarts of several filters wait for
-  each other.
+- The filter is `MT_NICE_FILTER`; `VideoStream` in `src/avs/plugin.cpp` puts the requests in order. A request counts from its
+  arrival. It fetches the input frames it probably needs (`Plan::wanted`), waits until no lower frame is waiting, runs the engine
+  alone, and copies the picture after that. Sound has a plain lock.
+- When requests have overlapped, frames nobody has asked for yet stay longer than `cache`: twice the largest number of
+  requests at a time, at most 1 GB (256 MB on the GPU). A script that never asks for some frames (`SelectEven()` after
+  `Lavfi`) uses that memory all the time.
+- Graphs are made one at a time in the whole process (`LogCapture` in `engine.cpp`).
 
 ## Measuring
 
@@ -28,8 +30,9 @@ same file share it. An existing file is only overwritten if it is such a log.
 | `kind` | `V` picture, `A` sound, `R` picture mvtools dropped and wants again |
 | `n` | frame, or first sample |
 | `thread`, `start` | who asked, and when |
-| `wait` | for our own lock. The wait for AviSynth's lock (`MT_SERIALIZED`) is before `start` and not visible |
-| `input` | fetching input frames, with all filters before this one |
+| `fetch` | input frames, before it is the request's turn; with all filters before this one |
+| `wait` | for its turn. (Until 2026-12-25 AviSynth's own lock came before `start` and was not visible) |
+| `input` | input frames the guess had missed: should be near 0. On the GPU also the upload |
 | `open` | making graphs |
 | `graph` | the rest of the engine: FFmpeg's filters |
 | `output` | copying to the AviSynth frame |
@@ -40,9 +43,9 @@ same file share it. An existing file is only overwritten if it is such a log.
 `--md5` compares the pictures instead. `--plugin` takes another build. Times need an idle machine. Restarts, extra frames
 and the share of time a lock is held hardly depend on the load.
 
-## Baseline, 2026-12-26
+## Baseline before the work, 2026-12-26
 
-4060 box (i5-13600K, 14 cores, idle), 200 frames 1080p, best of 3. "Now" is the code as it is. "Naive" only reports
+4060 box (i5-13600K, 14 cores, idle), 200 frames 1080p, best of 3. "Now" is commit 11937ed. "Naive" only reports
 `MT_NICE_FILTER` instead of `MT_SERIALIZED`. Starting the host takes 0.23 s of every time.
 
 | Case (`tests\prefetch.py`) | none | now, 8 | now, 20 | naive, 8 | naive, 20 |
@@ -85,6 +88,26 @@ Four graphs give nearly everything. Each graph saw only every Kth frame: a filte
 need its frames in a row, so a graph can jump ahead without being made again. A new graph costs 1 to 2 ms with these
 filters (`libplacebo`: about 180 ms).
 
+## After steps 1 and 2, 2026-12-26
+
+Same machine and settings. No restart and no extra frame in any case.
+
+| Case | none | before, 8 | after, 8 | before, 20 | after, 20 |
+|---|---|---|---|---|---|
+| `single` | 1.63 s | 1.39 | 1.24 | 1.53 | 1.34 |
+| `single_mt` | 1.21 | 1.08 | 1.02 | 1.22 | 1.04 |
+| `chain4` | 5.28 | 5.18 | 2.08 | 5.90 | 2.10 |
+| `chain4_mt` | 4.69 | 4.98 | 2.55 | 4.91 | 2.54 |
+| `chain4_temporal` | 6.79 | 6.63 | 1.79 | 65.10 | 1.81 |
+| `between_avs` | 4.74 | 3.91 | 1.58 | 3.98 | 1.63 |
+| `between_avs_temporal` | 5.15 | 3.59 | 1.72 | 3.96 | 1.80 |
+| `vulkan` | 1.11 | 1.36 | 1.35 | 1.35 | 1.37 |
+
+- Every filter of a chain is busy more than 95% of the time: only the pool can bring more.
+- gblur itself gets slower when four run at once (5.9 to 9.4 ms per frame), hqdn3d does not. Cause not examined.
+- 16 slice threads per graph are now slower than one (`chain4_mt` against `chain4`).
+- `vulkan` is still slower with Prefetch than without: upload (0.3 to 1.0 ms) and graph (2.7 to 3.6 ms) take longer. Open.
+
 ## Strategy
 
 **What is allowed comes from knowledge, how much is used comes from measuring.** A wrong guess about speed costs time; a wrong
@@ -111,15 +134,15 @@ together with `preroll=M`, meaning "M frames before are enough" (`LavfiScope` wo
 
 ## Plan
 
-- [ ] 1. In order, for every class: `MT_NICE_FILTER`; requests register on arrival and the lowest one goes first; a frame made
+- [x] 1. In order, for every class: `MT_NICE_FILTER`; requests register on arrival and the lowest one goes first; a frame made
       but not asked for yet stays longer than `cache`, up to a limit. Ends the restarts.
-- [ ] 2. Overlap, for every class: input frames fetched before the lock, output copied after it. The engine guesses the input
+- [x] 2. Overlap, for every class: input frames fetched before the lock, output copied after it. The engine guesses the input
       frames from the rates and from how far the inputs ran ahead; `feed()` still fetches what is missing.
 - [ ] 3. Pool for class A, jumps ahead inside a graph. To check: every filter of the table with jumping times, against a run
       from the start.
 - [ ] 4. Pool for class B with blocks. `graphs`, and class C with `preroll`.
 - [ ] 5. Threads per graph: fewer when several graphs run.
-- [ ] 6. Audio as before, without loss. Vulkan: a small pool (GPU memory).
+- [ ] 6. Audio as before, without loss. Vulkan: a small pool (GPU memory); why does Prefetch make it slower?
 
 Done when, at any thread count: no restarts in a run from start to end, `extra` is 0, same pictures; `chain4_temporal` is limited by
 its slowest filter (about 2 s instead of 65); `between_avs` comes near its `Lavfi` alone (1.4 s), with the pool near `avs_only`.

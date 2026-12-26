@@ -39,9 +39,9 @@ Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
   no problem was reported, but this was not tested on purpose.)
 - `LavfiVk` with Prefetch, except that sample 8 runs with it.
 
-## Prefetch gains almost nothing
+## Prefetch
 
-Cause, measurements and plan: [PREFETCH.md](PREFETCH.md).
+Chains overlap since 2026-12-26. Next: several graphs per filter. Measurements and plan: [PREFETCH.md](PREFETCH.md).
 
 ## Seeking
 

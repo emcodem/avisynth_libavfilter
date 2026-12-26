@@ -8,7 +8,7 @@
 namespace lavfi {
 
 namespace {
-constexpr char kHeader[] = "# avslavfi log 1";
+constexpr char kHeader[] = "# avslavfi log ";
 }
 
 std::shared_ptr<Trace> Trace::open(const std::string& path) {
@@ -34,7 +34,7 @@ std::shared_ptr<Trace> Trace::open(const std::string& path) {
 Trace::Trace(const std::string& path, bool append)
     : file_(path, append ? std::ios::app : std::ios::trunc), start_(Clock::now()) {
   if (!file_) throw Error("log: cannot write " + path);
-  file_ << kHeader << "\nfilter,kind,n,thread,start,wait,input,open,graph,output,made,fed,opens\n";
+  file_ << kHeader << "2\nfilter,kind,n,thread,start,fetch,wait,input,open,graph,output,made,fed,opens\n";
 }
 
 int Trace::add_filter(const std::string& description) {
@@ -50,7 +50,7 @@ void Trace::add(int filter, const Request& r, const Stats& s) {
   const auto us = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::microseconds>(d).count(); };
   std::lock_guard<std::mutex> l(m_);
   file_ << filter << ',' << r.kind << ',' << r.n << ',' << std::this_thread::get_id() << ',' << us(r.arrived - start_)
-        << ',' << us(r.locked - r.arrived) << ',' << us(s.input) << ',' << us(s.open) << ','
+        << ',' << us(r.fetched - r.arrived) << ',' << us(r.locked - r.fetched) << ',' << us(s.input) << ',' << us(s.open) << ','
         << us(r.made - r.locked - s.input - s.open) << ',' << us(r.done - r.made) << ',' << s.made << ',' << s.fed << ','
         << s.opens << '\n';
 }

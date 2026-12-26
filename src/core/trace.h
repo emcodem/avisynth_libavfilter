@@ -15,7 +15,7 @@ using Clock = std::chrono::steady_clock;
 
 // What an engine did since this was last reset. Always collected (a few clock reads per frame).
 struct Stats {
-  Clock::duration input{}, open{};  // spent waiting for input frames / making graphs
+  Clock::duration input{}, open{};  // spent waiting for input frames in the engine / making graphs
   int made = 0;                     // output frames, or blocks of samples, that came out of the graph
   int fed = 0;                      // input frames, or blocks of samples, that went in
   int opens = 0;                    // graphs made: every one is a restart
@@ -43,7 +43,7 @@ class Trace {
   struct Request {
     char kind;  // V: picture, A: sound, R: picture that mvtools wants again
     int64_t n;  // frame / first sample
-    Clock::time_point arrived, locked, made, done;
+    Clock::time_point arrived, fetched, locked, made, done;
   };
   int add_filter(const std::string& description);  // gives the number of the filter
   void add(int filter, const Request& r, const Stats& s);

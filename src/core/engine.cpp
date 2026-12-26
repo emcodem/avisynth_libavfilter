@@ -500,6 +500,7 @@ void VideoEngine::restart(int64_t wanted) {
   cache_.clear();
   next_ = 0;
   open(wanted > 0 ? start_for(wanted, fps_) : AVRational{0, 1});
+  valid_from_ = started_late_ ? wanted : 0;
 }
 
 void VideoEngine::run_to(int64_t n, void* host) {
@@ -516,8 +517,14 @@ void VideoEngine::run_to(int64_t n, void* host) {
     if (f->width != width_ || f->height != height_ || f->format != format_)
       throw Error("the graph changed its frame size or format at frame " + std::to_string(next_) +
                   "; a clip has to keep it");
+    if (next_ < valid_from_) {
+      ++next_;
+      continue;
+    }
     cache_.push_back({next_++, std::move(f)});
-    if (cache_.size() > static_cast<size_t>(opt_.cache)) cache_.pop_front();
+    const auto more = static_cast<int64_t>(cache_.size()) - opt_.cache;
+    if (more > (cache_.front().used ? 0 : keep_unused_)) cache_.pop_front();
+    if (more > 1 && cache_.front().used) cache_.pop_front();  // back to the normal size, step by step
   }
 }
 
@@ -525,10 +532,16 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
   n = std::clamp<int64_t>(n, 0, frames_ - 1);
   try {
     const bool too_early = cache_.empty() ? n < next_ : n < cache_.front().n;
-    const bool far_ahead = late_start_ && !ended_ && n > next_ + opt_.cache + to_units(back_, fps_, AV_ROUND_UP);
+    const bool far_ahead = late_start_ && !ended_ && n > next_ + opt_.cache + keep_unused_ + to_units(back_, fps_, AV_ROUND_UP);
     if (!graph_ || too_early || far_ahead) restart(n);
     run_to(n, host);
-    if (cache_.empty() && started_late_) {  // nothing came from the late start: from the start
+    // The graph ended before frame n: its last frame, from a graph that starts early enough for that one. If nothing
+    // came at all: from the start.
+    if (cache_.empty() && started_late_ && next_ > 1) {
+      restart(next_ - 1);
+      run_to(n, host);
+    }
+    if (cache_.empty() && started_late_) {
       restart(0);
       run_to(n, host);
     }
@@ -540,7 +553,34 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
   if (cache_.empty()) throw Error("the graph gives no frames");
   // past the graph's end: its last frame
   const int64_t i = std::min<int64_t>(n - cache_.front().n, static_cast<int64_t>(cache_.size()) - 1);
-  return cache_[static_cast<size_t>(std::max<int64_t>(i, 0))].frame.get();
+  Cached& c = cache_[static_cast<size_t>(std::max<int64_t>(i, 0))];
+  c.used = true;
+  return c.frame.get();
+}
+
+Plan VideoEngine::plan() const {
+  Plan p;
+  p.fps = fps_;
+  if (!cache_.empty()) p.first = cache_.front().n, p.last = cache_.back().n;
+  for (const Pad& pad : pads()) {
+    if (!pad.video) continue;
+    const AVRational rate = pad_rate(pad);
+    const int64_t ahead = p.last < 0 ? 0 : pad.next - 1 - to_units(to_time(p.last, fps_), rate, AV_ROUND_DOWN);
+    p.inputs.push_back({pad.clip, rate, pad_length(pad), ahead});
+  }
+  return p;
+}
+
+std::vector<std::pair<size_t, int64_t>> Plan::wanted(int64_t n) const {
+  constexpr int64_t kMost = 8;  // per input
+  std::vector<std::pair<size_t, int64_t>> out;
+  if (n >= first && n <= last) return out;
+  for (const Input& in : inputs) {
+    const auto at = [&](int64_t i) { return to_units(to_time(i, fps), in.rate, AV_ROUND_DOWN) + in.ahead; };
+    const int64_t to = std::min(at(n), in.length - 1);
+    for (int64_t i = std::max({at(n - 1) + 1, to - kMost + 1, int64_t{0}}); i <= to; ++i) out.emplace_back(in.clip, i);
+  }
+  return out;
 }
 
 // ---- AudioEngine
