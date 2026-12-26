@@ -8,6 +8,8 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <numeric>
 
 namespace lavfi {
 namespace {
@@ -38,6 +40,7 @@ constexpr int64_t kBlock = 1 << 16;
 constexpr int64_t kLongest = 8192;      // samples of a burst; more is no burst
 constexpr int64_t kAfter = 2 * kLongest;  // of the input after a block that may count: the rest of its last burst and the next one
 constexpr int64_t kJitter = 2;          // samples: bursts of e.g. 1601.6 samples start at whole ones
+constexpr int64_t kWindow = 32;         // samples that are judged together: sound or data
 constexpr size_t kBlocksKept = 4;
 
 struct PacketDeleter {
@@ -92,6 +95,7 @@ struct BurstDecoder::Block {
   int64_t found;    // the bursts that start before this sample are known
   int64_t done;     // the output is made up to here
   int64_t gap;      // the last burst ended here
+  int64_t rest = 0;  // everything before this sample is the rest of a burst that has lost its start
   size_t next = 0;  // burst
   std::deque<Burst> bursts;
   std::vector<std::pair<int64_t, int64_t>> unknown;  // data that cannot be decoded
@@ -176,6 +180,45 @@ void BurstDecoder::find(Block& k, int64_t upto, void* host) {
   k.found = s >= k.limit - 1 ? k.limit : s;
 }
 
+// Whether this window (a multiple of kWindow) belongs to the rest of a burst that has lost its start, or is the last one
+// before it: data up to the next burst. Data looks like noise at full level, sound changes much less from sample to sample.
+bool BurstDecoder::is_rest(Block& k, int64_t window, void* host) {
+  if (window < k.rest) return true;
+  int64_t data = 0, all = 0;
+  double wild = 0;
+  uint32_t bits = 0;
+  for (int64_t at = window; at < window + kLongest && at + kWindow <= k.limit; at += kWindow) {
+    need(at, at + kWindow, host);
+    const uint32_t* w = words_.data() + (at - words_at_) * 2;
+    double change = 0;
+    int count = 0;
+    for (int i = 2; i < 2 * kWindow; ++i) {
+      if (!w[i] || !w[i - 2]) continue;  // (zeros fill up the time to the next burst)
+      change += std::abs(static_cast<double>(static_cast<int32_t>(w[i])) - static_cast<int32_t>(w[i - 2]));
+      ++count;
+    }
+    if (at > window) bits = std::accumulate(w, w + 2 * kWindow, bits, std::bit_or<uint32_t>());
+    if (count > 3 && change >= 0.15 * 2147483648. * count)
+      data += kWindow, wild += change, all += count;
+    else if (at > window && (count > kWindow || (!data && count <= 3)))  // (a window with few samples says nothing)
+      return false;
+    if (!data) continue;
+    find(k, at + kWindow, host);
+    int64_t payload = 0, burst = 0;
+    int word_bits = 32;
+    for (size_t i = k.next; i < k.bursts.size(); ++i)
+      if (k.bursts[i].at >= at && k.bursts[i].at < at + kWindow) burst = k.bursts[i].at, payload = k.bursts[i].payload, word_bits = k.bursts[i].word_bits;
+    for (const auto& [from, to] : k.unknown)
+      if (from >= at && from < at + kWindow) burst = from, payload = to - from;
+    if (!payload) continue;
+    // (the last window may hold the start of the next burst, which has the same words)
+    if (at == window || data > 2 * payload || wild < 0.4 * 2147483648. * all || (word_bits < 32 && bits << word_bits)) return false;
+    k.rest = burst;
+    return true;
+  }
+  return false;
+}
+
 // Leaves b without samples if that fails.
 void BurstDecoder::decode(Block& k, Burst& b, void* host) {
   if (b.tried) return;
@@ -189,6 +232,7 @@ void BurstDecoder::decode(Block& k, Burst& b, void* host) {
     k.codec.reset(avcodec_alloc_context3(codec));
     if (!k.codec) throw Error("out of memory");
     k.codec->thread_count = 1;
+    k.codec->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
     k.codec->log_level_offset = 1000;  // quiet: damaged data is nothing unusual here
     if (avcodec_open2(k.codec.get(), codec, nullptr) < 0) {
       k.codec.reset();
@@ -282,15 +326,20 @@ void BurstDecoder::make(Block& k, int64_t upto, void* host) {
   if (k.done >= upto) return;
   const auto at = [&](int64_t s) { return k.samples.data() + (s - k.begin) * channels_; };
   const auto copy_pcm = [&](int64_t a, int64_t b) {
-    a = std::max(a, k.begin);
+    a = std::max(a, k.begin - kLongest);  // (a rest may begin before the block)
     b = std::min(b, k.end);
-    if (a >= b) return;
-    need(a, b, host);
-    for (int64_t s = a; s < b; ++s)
-      for (int c = 0; c < std::min(channels_, 2); ++c)
-        at(s)[c] = static_cast<float>(static_cast<int32_t>(words_[(s - words_at_) * 2 + c]) / 2147483648.);
+    for (int64_t s = a, end; s < b; s = end) {
+      const int64_t window = s / kWindow * kWindow;
+      end = std::min(b, window + kWindow);
+      if (is_rest(k, window, host)) continue;
+      if (end <= k.begin) continue;
+      need(s, end, host);
+      for (; s < end; ++s)
+        for (int c = 0; c < std::min(channels_, 2); ++c)
+          at(s)[c] = static_cast<float>(static_cast<int32_t>(words_[(s - words_at_) * 2 + c]) / 2147483648.);
+    }
     for (const auto& [from, to] : k.unknown)
-      for (int64_t s = std::max(a, from); s < std::min(b, to); ++s) std::fill_n(at(s), channels_, 0.f);
+      for (int64_t s = std::max({a, from, k.begin}); s < std::min(b, to); ++s) std::fill_n(at(s), channels_, 0.f);
   };
 
   need(k.done, upto, host);  // (in one piece)
@@ -302,8 +351,9 @@ void BurstDecoder::make(Block& k, int64_t upto, void* host) {
       if (k.found < std::min(sure, k.limit) || k.found <= k.done) {
         find(k, std::max({sure, upto, k.done + 1}), host);
       } else {
-        copy_pcm(k.done, k.found);
-        k.done = k.found;
+        const int64_t to = k.found;
+        copy_pcm(k.done, to);
+        k.done = to;
       }
       continue;
     }
@@ -326,6 +376,22 @@ void BurstDecoder::make(Block& k, int64_t upto, void* host) {
       }
     }
     const int64_t end = after ? std::min(b.at + b.span, after->at) : b.at + b.span;
+    if (!(after && after->continues) && !b.samples.empty()) {
+      // Zeros follow the data. If it is sound instead, that has begun within the data.
+      const int64_t a = b.at + b.payload, z = std::min({a + 8, end, k.limit});
+      const bool burst = std::any_of(k.unknown.begin(), k.unknown.end(), [&](const auto& u) { return u.first >= a && u.first < z; });
+      if (a < z && !burst) {
+        need(a, z, host);
+        const auto w = words_.begin() + (a - words_at_) * 2;
+        if (std::any_of(w, w + (z - a) * 2, [](uint32_t x) { return x != 0; })) b.samples.clear();
+      }
+      // Silence may be the end of good data too, but not if that is too loud.
+      need(b.at, a, host);
+      const auto w = words_.begin() + (a - words_at_) * 2;
+      if (b.payload > 10 && std::all_of(w - 16, w, [](uint32_t x) { return x == 0; }) &&
+          std::any_of(b.samples.begin(), b.samples.end(), [](float x) { return !(std::abs(x) <= 1.f); }))
+        b.samples.clear();
+    }
     if (!b.samples.empty() && b.at < k.end && b.at + b.span > k.begin) {
       const std::vector<float> s = stretch(b.continues ? before : nullptr, b, after && after->continues ? after : nullptr);
       for (int64_t t = std::max(b.at, k.begin); t < std::min(end, k.end); ++t)

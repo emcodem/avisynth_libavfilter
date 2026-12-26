@@ -77,8 +77,9 @@ between kinds of bursts and normal PCM.
 - The sound must arrive unchanged, as integers: no volume, no resampling, no float.
 - The output is float, at the sample rate of the PCM, with `channels` (8) channels; the ones a part does not have are
   silent. Normal PCM is copied to the first two. The channel order is that of FFmpeg's decoder.
-- A burst sounds from where it is in the PCM. Unknown data and bursts that FFmpeg's decoder refuses are silent. A burst that
-  was cut can be loud noise: its rest before normal PCM cannot be recognised, and FFmpeg may decode one with a wrong end.
+- A burst sounds from where it is in the PCM. Unknown data and damaged bursts are silent, also the rest of a burst that has
+  lost its start or its end at a cut. A few loud samples can remain there, and a burst whose damage FFmpeg's decoder does
+  not notice can still be noise. The rest is recognised only if a whole burst follows.
 - The source is read along with the requests, about one burst ahead. Jumps are fast and give the same samples as a run
   from the start.
 - Data types: the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.

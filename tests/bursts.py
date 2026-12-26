@@ -94,6 +94,26 @@ class Tests:
                           + " + ".join(f"c.Trim({n}, -2)" for n in at), 6)
         return same(got, np.concatenate([full[n * 1920:(n + 2) * 1920] for n in at]), 0)
 
+    def cuts(self, name):
+        """bursts that have lost their start or their end, next to normal sound: silence instead of loud noise"""
+        t = np.arange(20000) / 48000
+        tone = np.repeat((8000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2").view("<u2")[:, None], 2, 1)
+        streams = [(self.coded(name, "mp2"), 1152, (100, 200))]
+        if self.sample.exists():
+            streams.append((self.coded_1c(), 1920, (300, 900, 1500)))
+        for x, period, places in streams:
+            for cut in places:
+                data = x[period * 20 + cut:period * 24 + cut]
+                got = self.decode(name, self.clip(name, np.concatenate([tone, data, tone])) + ".LavfiDecodeFromPCM(channels=6)", 6)
+                start, end = len(tone), len(tone) + len(data)
+                loud = [i for i in (*range(start, start + period - cut), *range(end - cut, end)) if np.abs(got[i]).max() > 0.7]
+                if len(loud) > 4:
+                    return f"cut at {cut} of {period}: {len(loud)} loud samples, the first at {loud[0] - start}"
+                want = tone[:, :1].view("<i2") / 32768
+                for part, w in ((got[:start - 64], want[:-64]), (got[end + period:], want[period:])):
+                    if np.abs(part[:, :2] - w).max() > 1e-6:
+                        return f"cut at {cut} of {period}: the normal sound is off"
+
     def word_sizes(self, name):
         """packed bits: 16, 20 and 24 bit words after each other in a 24 bit stream"""
         x = self.coded(name, "ac3")
@@ -118,6 +138,7 @@ class Tests:
             "ac3": ("ac3", 48000, CLOSE), "eac3": ("eac3", 192000, CLOSE), "dts": ("dca",), "aac": ("aac",), "mp3": ("libmp3lame",), "mp2": ("mp2",)}.items()}
         c["burst_changes"], c["burst_jumps"], c["burst_word_sizes"] = self.changes, self.jumps, self.word_sizes
         tone = 'BlankClip(length=50, width=64, height=64, fps=25, audio_rate=48000, {})'
+        c["burst_cuts"] = self.cuts
         c["burst_err_channels"] = lambda n: self.error(n, tone.format("channels=1") + ".LavfiDecodeFromPCM()", "must have the 2 channels")
         c["burst_err_float"] = lambda n: self.error(n, tone.format('channels=2, sample_type="float"') + ".LavfiDecodeFromPCM()", "unchanged 16, 24 or 32 bit")
         if self.sample.exists():

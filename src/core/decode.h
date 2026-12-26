@@ -38,6 +38,7 @@ class BurstDecoder {
   void make(Block& k, int64_t upto, void* host);  // the block's samples before upto
   void need(int64_t from, int64_t to, void* host);  // these are in the window then
   void find(Block& k, int64_t upto, void* host);  // the bursts that start before upto
+  bool is_rest(Block& k, int64_t window, void* host);
   void decode(Block& k, Burst& b, void* host);
   std::vector<float> stretch(const Burst* before, const Burst& b, const Burst* after);
 
