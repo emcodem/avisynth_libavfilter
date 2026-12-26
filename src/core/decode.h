@@ -41,12 +41,15 @@ class BurstDecoder {
   bool is_rest(Block& k, int64_t window, void* host);
   void decode(Block& k, Burst& b, void* host);
   std::vector<float> stretch(const Burst* before, const Burst& b, const Burst* after);
+  double start(const Block& k, size_t i) const;
+  std::vector<float> stretch_evenly(const Block& k, const Burst* before, const Burst& b, const Burst* after);
 
   AudioInput in_;
   int channels_;
   std::vector<uint32_t> words_;  // the window: PCM as 32 bit, left and right in turn
   int64_t words_at_ = 0;         // its first sample
   std::map<std::pair<std::pair<int, int>, int>, std::unique_ptr<SwrContext, SwrDeleter>> resamplers_;
+  std::map<std::pair<int, int>, std::vector<float>> sincs_;
   std::deque<std::unique_ptr<Block>> blocks_;  // the newest last
 };
 

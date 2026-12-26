@@ -133,6 +133,24 @@ class Tests:
         got = self.decode(name, self.clip(name, y << (container - 24), container) + ".LavfiDecodeFromPCM(channels=6)", 6)
         return same(got, self.want(name, "s337m", x).reshape(-1, 6)[:len(got)], 0, edge=64)
 
+    def uneven_1c(self, name):
+        """bursts of 1601.6 samples, as at 29.97 fps: 1601 or 1602 apart, but the sound has to run evenly"""
+        n, rate = 40, 40040  # (the frames are for 25 fps: at this rate they last that long)
+        x = self.coded_1c()[:n * 1920]
+        at = [-(-i * 8008 // 5) for i in range(n + 1)]
+        frames = [repack_1c(x[i * 1920:(i + 1) * 1920].reshape(-1)[4:], 20) for i in range(n)]
+        s = np.concatenate([burst(20, 0x1C, len(w) * 20, w, 1602)[:at[i + 1] - at[i]] for i, w in enumerate(frames)])
+        got = self.decode(name, self.clip(name, s, 24, rate) + ".LavfiDecodeFromPCM(channels=6)", 6)
+        raw = self.want(name, "s337m", x, 44800).reshape(-1, 6)
+        t = np.arange(at[20], at[24])
+        want, pos, cut = np.zeros((len(t), 6)), (t - 0.4) * 1792 / 1601.6, 0.97 * 1601.6 / 1792  # (0.4: the mean of the rounding)
+        for k in range(-31, 33):
+            i = np.floor(pos).astype(int) + k
+            want += (np.sinc((pos - i) * cut) * cut * np.cos(np.pi * (pos - i) / 64) ** 2)[:, None] * raw[i]
+        error = 20 * np.log10(np.sqrt(((got[t] - want) ** 2).mean() / (want ** 2).mean()))
+        if not error < -90:
+            return f"the error is only {-error:.0f} dB below the sound"
+
     def cases(self):
         c = {f"burst_{k}": (lambda n, a=a: self.codec(n, *a)) for k, a in {
             "ac3": ("ac3", 48000, CLOSE), "eac3": ("eac3", 192000, CLOSE), "dts": ("dca",), "aac": ("aac",), "mp3": ("libmp3lame",), "mp2": ("mp2",)}.items()}
@@ -144,6 +162,7 @@ class Tests:
         if self.sample.exists():
             for bits, container in ((16, 24), (20, 24), (20, 32), (24, 24)):
                 c[f"burst_1c_{bits}_in_{container}"] = lambda n, b=bits, k=container: self.word_sizes_1c(n, b, k)
+            c["burst_1c_uneven"] = self.uneven_1c
         else:
             print(f"SKIPPED: the tests of data type 0x1C, no {self.sample} (see tests/bursts.py)")
         return c

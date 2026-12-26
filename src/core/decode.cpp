@@ -41,6 +41,8 @@ constexpr int64_t kLongest = 8192;      // samples of a burst; more is no burst
 constexpr int64_t kAfter = 2 * kLongest;  // of the input after a block that may count: the rest of its last burst and the next one
 constexpr int64_t kJitter = 2;          // samples: bursts of e.g. 1601.6 samples start at whole ones
 constexpr int64_t kWindow = 32;         // samples that are judged together: sound or data
+constexpr size_t kAverage = 10;         // bursts; at 29.97 fps their distances repeat after 5
+constexpr int kTaps = 32, kPhases = 1024;  // of stretch_evenly(): samples on each side, steps between two samples
 constexpr size_t kBlocksKept = 4;
 
 struct PacketDeleter {
@@ -306,6 +308,61 @@ std::vector<float> BurstDecoder::stretch(const Burst* before, const Burst& b, co
   return out;
 }
 
+// Bursts of e.g. 1601.6 samples start at whole ones, 1601 or 1602 apart. This is where burst i would start without the
+// rounding, but for an offset of less than a sample that stays the same.
+double BurstDecoder::start(const Block& k, size_t i) const {
+  const Burst& b = k.bursts[i];
+  const double length = static_cast<double>(b.count) * in_.rate / b.rate;
+  double sum = 0;
+  size_t n = 0;
+  do {
+    sum += static_cast<double>(k.bursts[i - n].at - b.at) + static_cast<double>(n) * length;
+    ++n;
+  } while (n < kAverage && n <= i && k.bursts[i - n + 1].continues);
+  return static_cast<double>(b.at) + sum / static_cast<double>(n);
+}
+
+// Like stretch() for such bursts: at the same speed for all of them.
+std::vector<float> BurstDecoder::stretch_evenly(const Block& k, const Burst* before, const Burst& b, const Burst* after) {
+  constexpr double kPi = 3.14159265358979323846;
+  std::vector<float>& sinc = sincs_[{b.rate, in_.rate}];
+  if (sinc.empty()) {
+    const double cutoff = 0.97 * std::min(1., static_cast<double>(in_.rate) / b.rate);
+    for (int p = 0; p <= kPhases; ++p) {
+      double taps[2 * kTaps], sum = 0;
+      for (int i = 0; i < 2 * kTaps; ++i) {
+        const double x = i - kTaps + 1 - static_cast<double>(p) / kPhases, y = kPi * cutoff * x, w = std::cos(kPi / 2 * x / kTaps);
+        sum += taps[i] = (y == 0 ? 1 : std::sin(y) / y) * w * w;
+      }
+      for (const double t : taps) sinc.push_back(static_cast<float>(t / sum));
+    }
+  }
+
+  const int channels = b.channels, n = static_cast<int>(b.count);
+  std::vector<float> in(static_cast<size_t>(n + 4 * kTaps) * channels);  // the burst with 2 * kTaps samples around it
+  const auto alike = [&](const Burst* x) { return x && x->samples.size() == b.samples.size() && x->channels == channels && n >= 2 * kTaps; };
+  if (alike(before)) std::copy(before->samples.end() - 2 * kTaps * channels, before->samples.end(), in.begin());
+  std::copy(b.samples.begin(), b.samples.end(), in.begin() + 2 * kTaps * channels);
+  if (alike(after)) std::copy_n(after->samples.begin(), 2 * kTaps * channels, in.end() - 2 * kTaps * channels);
+
+  const double from = start(k, k.next), length = after ? start(k, k.next + 1) - from : static_cast<double>(b.count) * in_.rate / b.rate;
+  std::vector<float> out(static_cast<size_t>(b.span) * channels);
+  for (int64_t t = 0; t < b.span; ++t) {
+    const double at = std::clamp((static_cast<double>(b.at + t) - from) * n / length, -static_cast<double>(kTaps), static_cast<double>(n + kTaps - 1));
+    const double whole = std::floor(at), phase = (at - whole) * kPhases;
+    const int p = std::min(static_cast<int>(phase), kPhases - 1);
+    const float part = static_cast<float>(phase - p);
+    const float *a = sinc.data() + p * 2 * kTaps, *z = a + 2 * kTaps;
+    const float* s = in.data() + (static_cast<int64_t>(whole) + kTaps + 1) * channels;
+    float* d = out.data() + t * channels;
+    for (int j = 0; j < 2 * kTaps; ++j, s += channels) {
+      const float g = a[j] + (z[j] - a[j]) * part;
+      for (int c = 0; c < channels; ++c) d[c] += g * s[c];
+    }
+  }
+  return out;
+}
+
 BurstDecoder::Block& BurstDecoder::block(int64_t index) {
   for (const auto& b : blocks_)
     if (b->index == index) return *b;
@@ -393,7 +450,10 @@ void BurstDecoder::make(Block& k, int64_t upto, void* host) {
         b.samples.clear();
     }
     if (!b.samples.empty() && b.at < k.end && b.at + b.span > k.begin) {
-      const std::vector<float> s = stretch(b.continues ? before : nullptr, b, after && after->continues ? after : nullptr);
+      const double length = static_cast<double>(b.count) * in_.rate / b.rate;
+      const bool whole = std::abs(length - std::round(length)) < 0.02;  // (FFmpeg's sample rates are rounded)
+      const Burst *x = b.continues ? before : nullptr, *y = after && after->continues ? after : nullptr;
+      const std::vector<float> s = whole ? stretch(x, b, y) : stretch_evenly(k, x, b, y);
       for (int64_t t = std::max(b.at, k.begin); t < std::min(end, k.end); ++t)
         std::copy_n(s.data() + (t - b.at) * b.channels, b.channels, at(t));
     }
