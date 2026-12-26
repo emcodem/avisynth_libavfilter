@@ -166,6 +166,22 @@ UHD 50p DNxHR with sound, `samples\10_scope.avs`, 380 frames, start included:
 | `gpu=false` | 23 | 24 |
 | the file alone | 141 | |
 
+**`gpu=false`** was still one graph then: only the drawing of the sound overlapped. Split too, same pictures, `tests\scope_speed.py`,
+300 frames, start included:
+
+| CPU scope, 4060 box | fps |
+|---|---|
+| one graph | 24 |
+| numbers + picture, waveform, vectorscope, drawing | 34 |
+| the picture apart from the numbers | 36 |
+| **numbers + picture in two graphs, even and odd frames (`Interleave`)** | **46** |
+| the same with three or four graphs | 46-47 |
+| vectorscope in two graphs too | 45 |
+| one conversion shared by waveform and vectorscope | 47 |
+
+`signalstats` takes 26 ms per frame of the real file (16 with the made-up source above). With two graphs it is 35 each: the
+CPU is full, more overlap brings nothing. 6 or 8 threads are not faster than 4.
+
 More than 4 threads were slower, over ssh (6 threads: 49 fps, 4: 58). `python tests\scope_speed.py file` measures it.
 
 ## Strategy

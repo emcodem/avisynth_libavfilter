@@ -84,14 +84,6 @@ function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool 
     ready = c.IsPlanar && !c.IsRGB && !c.IsYUVA && !c.IsY && !c.IsYV411     # nothing to convert before the GPU
     count = gpu ? (ready ? c : c.Lavfi(yuv, preroll=1)).LavfiVk("setparams=range=pc:colorspace=" + mname + ",libplacebo=w=1480:h=920:format=yuv444p:range=tv:colorspace=bt709:dithering=none:peak_detect=0"
         \ + ":shader_cache='" + ReplaceStr(ReplaceStr(LS_cache, "\", "/"), ":", "\:") + "':custom_shader_bin=" + LS_Hex(LS_Shader(b, wave, vect)) + ",hwdownload,format=yuv444p,setsar=1," + tag, preroll=1) : c
-    scopes = gpu
-        \ ? "[0:v][1:v]overlay=(704-w)/2:(396-h)/2:format=yuv444"
-        \ : "[0:v]" + yuv + ",signalstats,split=3[p][w][c];[p]" + picture + ",pad=1480:920:(704-iw)/2:(396-ih)/2:black[base];"
-        \ + "[w]format=yuv444p,waveform=mode=column:components=1:display=stack:intensity=" + String(Min(Max(35. / c.Height * wave, 0.004), 1))
-        \ + ":tint0=-0.25:tint1=-0.25,scale=704:396,format=yuv444p," + tag + "[wave];"
-        \ + "[c]scale=flags=neighbor,format=yuv444p,vectorscope=mode=color3:intensity=" + String(Min(Max(12000. / c.Width / c.Height * vect, 0.004), 1))
-        \ + ",scale=480:480:flags=neighbor,format=yuv444p," + tag + "[vec];"
-        \ + "[base][wave]overlay=710:0:format=yuv444[x];[x][vec]overlay=112:418:format=yuv444"
     labels = gpu
         \ ? LS_Text("Y min", 6, 441, 13) + LS_Text("Y avg", 6, 461, 13) + LS_Text("Y max", 6, 481, 13)
         \ + LS_Text("U min", 6, 511, 13) + LS_Text("U max", 6, 531, 13) + LS_Text("V min", 6, 561, 13) + LS_Text("V max", 6, 581, 13)
@@ -99,15 +91,26 @@ function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool 
         \ + LS_Text("U min " + stat + "UMIN}", 8, 498, 13) + LS_Text("U max " + stat + "UMAX}", 8, 516, 13)
         \ + LS_Text("V min " + stat + "VMIN}", 8, 540, 13) + LS_Text("V max " + stat + "VMAX}", 8, 558, 13)
 
-    draw = scopes
+    # CPU: numbers and picture, waveform, vectorscope. signalstats is the slowest: one graph for the even
+    # frames and one for the odd ones. Its differences to the frame before are not used and would be wrong then
+    nums  = yuv + ",signalstats," + picture + ",pad=1480:920:(704-iw)/2:(396-ih)/2:black" + labels
+        \ + ",metadata=delete:lavfi.signalstats.YDIF,metadata=delete:lavfi.signalstats.UDIF,metadata=delete:lavfi.signalstats.VDIF"
+    base  = gpu ? c : c.FrameCount < 2 ? c.Lavfi(nums, preroll=1) : Interleave(c.SelectEven().Lavfi(nums, preroll=1), c.SelectOdd().Lavfi(nums, preroll=1))
+    waves = gpu ? c : c.Lavfi(yuv + ",format=yuv444p,waveform=mode=column:components=1:display=stack:intensity=" + String(Min(Max(35. / c.Height * wave, 0.004), 1))
+        \ + ":tint0=-0.25:tint1=-0.25,scale=704:396,format=yuv444p," + tag, preroll=1)
+    vects = gpu ? c : c.Lavfi(yuv + ",scale=flags=neighbor,format=yuv444p,vectorscope=mode=color3:intensity=" + String(Min(Max(12000. / c.Width / c.Height * vect, 0.004), 1))
+        \ + ",scale=480:480:flags=neighbor,format=yuv444p," + tag, preroll=1)
+
+    draw = (gpu ? "[0:v][1:v]overlay=(704-w)/2:(396-h)/2:format=yuv444"
+        \         : "[2:v][0:v]overlay=710:0:format=yuv444[x];[x][1:v]overlay=112:418:format=yuv444")
         \ + lines
         \ + ",drawbox=112:418:480:480:white@0.35:1,drawbox=112:657:480:1:white@0.25:fill,drawbox=351:418:1:480:white@0.25:fill"
         \ + (targets ? LS_Targets(m, full) : "")
         \ + LS_Text(bits, 8, 418, 12, "gray")
-        \ + labels
+        \ + (gpu ? labels : "")
         \ + LS_Text(info, 8, 901, 14) + LS_Text(tc, 1360, 899, 17)
         \ + (c.HasAudio ? "" : LS_Text("no audio", 1040, 640, 18, "gray"))
-    v = gpu ? Lavfi(count, small, draw, preroll=1) : c.Lavfi(draw, preroll=1)
+    v = gpu ? Lavfi(count, small, draw, preroll=1) : Lavfi(waves, vects, base, draw, preroll=1)
     v = c.HasAudio ? Lavfi(v, LS_Audio(c, fps, zoom), "[0:v][1:v]overlay=700:428:format=yuv444", preroll=1) : v
     return threads > 0 ? v.Prefetch(threads) : v
 }
