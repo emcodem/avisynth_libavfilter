@@ -136,6 +136,38 @@ per second without the time of the source alone. The scope cases and `signalstat
 **Result: no pool for now.** Who has one slow filter can split it in the script (`samples\11_several_graphs.avs`). The pool
 comes back if a real script needs it, then as `graphs=N` set by the user, not automatic.
 
+## Upload before the turn, and the scope, 2026-12-26
+
+**All tables above were measured over ssh, where Windows 11 keeps a process on the E-cores**: too slow, by up to half. The
+scripts now switch that off (`full_speed` in `tests\prefetch.py`). The pool again, 4060 box, `Prefetch(14)`, best of 2:
+
+| fps | 1 graph, auto threads | 1 x 1 | 2 x 1 | 4 x 1 | 4 x 4 | 8 x 1 |
+|---|---|---|---|---|---|---|
+| gblur | 564 | 458 | 871 | 1125 | 1789 | 1029 |
+| bilateral | 488 | 101 | 187 | 260 | 327 | 256 |
+| `chain4` | 276 | 228 | 223 | 187 | 188 | 164 |
+| `between_avs` | 321 | 280 | 310 | 272 | 251 | 234 |
+| signalstats, UHD | 62 | 22 | 47 | 106 | 184 | 185 |
+
+Whole scripts now lose with several graphs: the decision against the pool stands.
+
+**Vulkan**: the upload (UHD 4:2:2 10 bit: 5 of 8 ms) was made during the turn. It is now made while fetching, one at a time per
+input. `avgblur_vulkan`, 1080p, 1000 frames: 260 fps without Prefetch, with 8 threads 303 before and 359 now. That Prefetch made
+it slower came mostly from the E-cores and does not show in this longer run. Each waiting request holds an uploaded frame: with
+UHD 4:2:2 10 bit 33 MB of GPU memory per thread. `hwupload` in a `Lavfi` graph is not helped: use `LavfiVk`.
+
+**`LavfiScope`** was one graph. Now picture, counting (`LavfiVk`) and drawing are filters of their own, with `Prefetch(4)` at the end.
+UHD 50p DNxHR with sound, `samples\10_scope.avs`, 380 frames, start included:
+
+| | before | now |
+|---|---|---|
+| as it is | 60 fps | 98 |
+| with `Prefetch(4)` behind it | 74 | 97 |
+| `gpu=false` | 23 | 24 |
+| the file alone | 141 | |
+
+More than 4 threads were slower, over ssh (6 threads: 49 fps, 4: 58). `python tests\scope_speed.py file` measures it.
+
 ## Strategy
 
 (The pool in this section is not built, see above.)
@@ -172,7 +204,7 @@ together with `preroll=M`, meaning "M frames before are enough" (`LavfiScope` wo
       from the start.
 - [ ] 4. (Put off) Pool for class B with blocks. `graphs`, and class C with `preroll`.
 - [ ] 5. (Put off) Threads per graph: fewer when several graphs run.
-- [ ] 6. Audio as before, without loss. Vulkan: a small pool (GPU memory); why does Prefetch make it slower?
+- [x] 6. Vulkan: upload before the turn.
 
 Done when, at any thread count: no restarts in a run from start to end, `extra` is 0, same pictures; `chain4_temporal` is limited by
 its slowest filter (about 2 s instead of 65); `between_avs` comes near its `Lavfi` alone (1.4 s), with the pool near `avs_only`.

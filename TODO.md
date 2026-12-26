@@ -41,8 +41,7 @@ Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
 
 ## Prefetch
 
-Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. Next: why
-Vulkan is slower with Prefetch. Measurements and plan: [PREFETCH.md](PREFETCH.md).
+Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. Measurements and plan: [PREFETCH.md](PREFETCH.md).
 
 ## Seeking
 
@@ -66,9 +65,8 @@ Windows only so far. To do:
 
 ## Scope sample (`samples/LavfiScope.avsi`)
 
-UHD 50p HLG on an idle machine: 46 fps with the Vulkan shader, 16 with the CPU filters (`signalstats` 30 ms, vectorscope 11,
-waveform 4, rest 3 per frame). For real time: picture, text and lines on the GPU too, or several graphs per
-filter (PREFETCH.md: nearly all the work is in one graph).
+UHD 50p HLG: 98 fps with the Vulkan shader on the 4060 box, 24 with `gpu=false` (PREFETCH.md). There `signalstats` is the limit; only
+several graphs of it would help.
 
 ## Later
 

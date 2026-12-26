@@ -34,6 +34,15 @@ CASES = {
 }
 
 
+def full_speed(process):
+    """Windows 11 keeps a process without a window (ssh, services) on the E-cores at a low clock: not for our numbers."""
+    class State(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_ulong), ("control", ctypes.c_ulong), ("state", ctypes.c_ulong)]
+    s = State(1, 1, 0)  # EXECUTION_SPEED: under our control, not throttled
+    if not ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(int(process._handle)), 4, ctypes.byref(s), ctypes.sizeof(s)):
+        print("warning: the process may be throttled")
+
+
 def cpu_seconds(process):
     a = [ctypes.c_ulonglong() for _ in range(4)]
     ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(process._handle)), *map(ctypes.byref, a))
@@ -61,6 +70,7 @@ def measure(case, threads):
     a = time.time()
     p = subprocess.Popen([t.HOST, "-v", "error", "-i", str(f), "-map", "0:v", "-f", "null", "-"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    full_speed(p)
     err = p.communicate(timeout=600)[1]
     s = time.time() - a
     if p.returncode or err.strip():

@@ -8,7 +8,7 @@ Times: one after the other, for an idle machine. fps is without the time of the 
 """
 import argparse, concurrent.futures as cf, os, subprocess, time
 import run_tests as t
-from prefetch import AVS, load
+from prefetch import AVS, full_speed, load
 
 HD = ("1920x1080", "yuv420p")
 UHD = ("3840x2160", "yuv420p10")
@@ -21,7 +21,7 @@ def f(graph):
 
 def scope(gpu):
     # (its number of threads is its own)
-    return lambda clip, threads: f'{clip}.LavfiScope(type="nits", mode="HLG", gpu={gpu})'
+    return lambda clip, threads: f'{clip}.LavfiScope(type="nits", mode="HLG", gpu={gpu}, threads=0)'
 
 
 # source, frames, steps: a function is a filter to be split, a string is AviSynth's own
@@ -61,10 +61,12 @@ def seconds(name, text):
     file = t.OUT / f"{name}.avs"
     file.write_text(f'LoadPlugin("{t.PLUGIN}")\n{text}\n')
     a = time.time()
-    p = subprocess.run([t.HOST, "-v", "error", "-i", str(file), "-map", "0:v", "-f", "null", "-"],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300)
-    if p.returncode or p.stderr.strip():
-        raise RuntimeError(f"{name}: {p.stderr.strip()[:500]}")
+    p = subprocess.Popen([t.HOST, "-v", "error", "-i", str(file), "-map", "0:v", "-f", "null", "-"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    full_speed(p)
+    err = p.communicate(timeout=300)[1]
+    if p.returncode or err.strip():
+        raise RuntimeError(f"{name}: {err.strip()[:500]}")
     return time.time() - a
 
 

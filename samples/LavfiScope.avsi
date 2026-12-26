@@ -13,6 +13,8 @@
 #   gpu         true: waveform, vectorscope and the numbers are counted by a Vulkan shader (LS_Shader), run by libplacebo;
 #               false: the FFmpeg filters waveform, vectorscope and signalstats on the CPU. Both count every pixel.
 #   font        a font file, with / and without the drive's backslash
+#   threads     of the Prefetch at the end of the scope, 4; 0: none, for scripts with a Prefetch of their own behind it
+#               (two of them are slower than one)
 #
 # _Matrix and _ColorRange of the clip count. Without them: limited range; 601 up to 576 lines, 2020 for UHD with 10 bit
 # or more, else 709.
@@ -20,7 +22,7 @@
 # compiled shaders, for fast jumps: small files LavfiScope_cache* next to this file
 global LS_cache = ScriptDir() + "LavfiScope_cache_"
 
-function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool "targets", float "wave", float "vect", float "zoom", string "matrix", bool "gpu", string "font")
+function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool "targets", float "wave", float "vect", float "zoom", string "matrix", bool "gpu", string "font", int "threads")
 {
     Assert(c.HasVideo, "LavfiScope: the clip has no picture")
     transfer = LS_Prop(c, "_Transfer", 2)
@@ -29,6 +31,7 @@ function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool 
     detailed = Default(detailed, false)
     targets  = Default(targets, true)
     gpu      = Default(gpu, true)
+    threads  = Default(threads, 4)
     wave     = Default(wave, 1.0)
     vect     = Default(vect, 1.0)
     zoom     = Default(zoom, 1.0)
@@ -76,11 +79,13 @@ function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool 
     picture = "scale=w='trunc(min(704,396*dar)/2)*2':h='trunc(min(396,704/dar)/2)*2':out_color_matrix=bt709:out_range=tv,"
         \ + "setsar=1,format=yuv444p," + tag
     # GPU: the tag full range makes libplacebo give the shader the values as they are
+    # Picture, counting and drawing are filters of their own: Prefetch runs them at the same time.
+    small = gpu ? c.Lavfi(yuv + "," + picture, preroll=1) : c
+    ready = c.IsPlanar && !c.IsRGB && !c.IsYUVA && !c.IsY && !c.IsYV411     # nothing to convert before the GPU
+    count = gpu ? (ready ? c : c.Lavfi(yuv, preroll=1)).LavfiVk("setparams=range=pc:colorspace=" + mname + ",libplacebo=w=1480:h=920:format=yuv444p:range=tv:colorspace=bt709:dithering=none:peak_detect=0"
+        \ + ":shader_cache='" + ReplaceStr(ReplaceStr(LS_cache, "\", "/"), ":", "\:") + "':custom_shader_bin=" + LS_Hex(LS_Shader(b, wave, vect)) + ",hwdownload,format=yuv444p,setsar=1," + tag, preroll=1) : c
     scopes = gpu
-        \ ? "[0:v]" + yuv + ",split[p][s];[p]" + picture + "[pic];"
-        \ + "[s]setparams=range=pc,hwupload,libplacebo=w=1480:h=920:format=yuv444p:range=tv:colorspace=bt709:dithering=none:peak_detect=0"
-        \ + ":shader_cache='" + ReplaceStr(ReplaceStr(LS_cache, "\", "/"), ":", "\:") + "':custom_shader_bin=" + LS_Hex(LS_Shader(b, wave, vect)) + ",hwdownload,format=yuv444p,setsar=1," + tag + "[scopes];"
-        \ + "[scopes][pic]overlay=(704-w)/2:(396-h)/2:format=yuv444"
+        \ ? "[0:v][1:v]overlay=(704-w)/2:(396-h)/2:format=yuv444"
         \ : "[0:v]" + yuv + ",signalstats,split=3[p][w][c];[p]" + picture + ",pad=1480:920:(704-iw)/2:(396-ih)/2:black[base];"
         \ + "[w]format=yuv444p,waveform=mode=column:components=1:display=stack:intensity=" + String(Min(Max(35. / c.Height * wave, 0.004), 1))
         \ + ":tint0=-0.25:tint1=-0.25,scale=704:396,format=yuv444p," + tag + "[wave];"
@@ -94,15 +99,17 @@ function LavfiScope(clip c, string "mode", string "type", bool "detailed", bool 
         \ + LS_Text("U min " + stat + "UMIN}", 8, 498, 13) + LS_Text("U max " + stat + "UMAX}", 8, 516, 13)
         \ + LS_Text("V min " + stat + "VMIN}", 8, 540, 13) + LS_Text("V max " + stat + "VMAX}", 8, 558, 13)
 
-    v = c.Lavfi(scopes
+    draw = scopes
         \ + lines
         \ + ",drawbox=112:418:480:480:white@0.35:1,drawbox=112:657:480:1:white@0.25:fill,drawbox=351:418:1:480:white@0.25:fill"
         \ + (targets ? LS_Targets(m, full) : "")
         \ + LS_Text(bits, 8, 418, 12, "gray")
         \ + labels
         \ + LS_Text(info, 8, 901, 14) + LS_Text(tc, 1360, 899, 17)
-        \ + (c.HasAudio ? "" : LS_Text("no audio", 1040, 640, 18, "gray")), preroll=1)
-    return c.HasAudio ? Lavfi(v, LS_Audio(c, fps, zoom), "[0:v][1:v]overlay=700:428:format=yuv444", preroll=1) : v
+        \ + (c.HasAudio ? "" : LS_Text("no audio", 1040, 640, 18, "gray"))
+    v = gpu ? Lavfi(count, small, draw, preroll=1) : c.Lavfi(draw, preroll=1)
+    v = c.HasAudio ? Lavfi(v, LS_Audio(c, fps, zoom), "[0:v][1:v]overlay=700:428:format=yuv444", preroll=1) : v
+    return threads > 0 ? v.Prefetch(threads) : v
 }
 
 function LS_Audio(clip c, string fps, float zoom)
