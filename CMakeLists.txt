@@ -16,9 +16,9 @@ target_include_directories(lavfi_core PUBLIC src)
 target_include_directories(lavfi_core SYSTEM PRIVATE "${VULKAN_INCLUDE_DIR}" PUBLIC third_party/mvtools)
 target_link_libraries(lavfi_core PUBLIC ffmpeg_libs)
 
-add_library(avslavfi MODULE src/avs/plugin.cpp src/vs/plugin.cpp)
+add_library(avslavfi MODULE src/avs/plugin.cpp src/vs/plugin.cpp src/vs/gpu_frames.cpp src/vs/gpu_frames.h)
 target_include_directories(avslavfi SYSTEM PRIVATE third_party/avisynth third_party/vapoursynth "${VULKAN_INCLUDE_DIR}")
-target_compile_definitions(avslavfi PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(avslavfi PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}" VS_USE_API_43)
 target_link_libraries(avslavfi PRIVATE lavfi_core)
 
 foreach(t lavfi_core avslavfi)

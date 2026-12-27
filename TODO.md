@@ -49,10 +49,14 @@ Windows only so far. To do:
 
 ## VapourSynth
 
-Video on the CPU works since 2026-12-27. To do:
+Video works since 2026-12-27, on the CPU and with the GPU frames of R82 (`FilterVk`, `SourceVk`). Token frames of mvtools are
+not needed here: its bridge converts GPU frames of R82 itself. To do:
 
-- Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
-  Waits for the stable external API that mvtools is getting; `src/gpu/mvtools_gpu.*` (exactly API 44) should move to it too.
+- GPU resets (`nvlddmkm` event 153, "device lost") when 8 threads make and drop Vulkan filters at the same time, with `Filter`
+  and `hwupload` as well as with `FilterVk`. Not seen when one thread at a time made the filters (3 runs). Cause unknown.
+  Reproduce it only on a test machine: the reset hits every program that uses the GPU.
+- The memory of FFmpeg's own Vulkan frames is not declared to VapourSynth, only the imported memory is.
+- A new VapourSynth API version needs a new build with its `VSVulkan4.h`: the plugin uses GPU frames with API 4.3 only.
 - Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
 - Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
 

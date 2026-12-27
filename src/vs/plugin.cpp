@@ -1,4 +1,5 @@
 // VapourSynth adapter (namespace lavfi): Filter(clips, graph), Source(graph), Version(). Video only.
+// FilterVk, SourceVk: the graph works on Vulkan frames; its clips and outputs can be GPU frames of VapourSynth.
 //
 // VapourSynth does not let a filter wait for an input frame: it has to ask for frames and return. So a request asks for
 // the frames the graph probably wants. If the graph wants another one all the same, the engine stops there (NotThere),
@@ -12,11 +13,13 @@
 #include "core/fields.h"
 #include "core/trace.h"
 #include "gpu/vulkan.h"
+#include "vs/gpu_frames.h"
 
 extern "C" {
 #include <libavutil/buffer.h>
 #include <libavutil/dict.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 }
 
 #include <algorithm>
@@ -35,10 +38,13 @@ namespace {
 using lavfi::Clock;
 using lavfi::Error;
 using lavfi::FramePtr;
+using lavfi::GpuCore;
+using lavfi::vs_plane;
 using Key = std::pair<size_t, int64_t>;  // clip, frame
 
 const VSAPI* vsapi = nullptr;  // the same for the whole process
 bool new_range = false;        // _Range (0 limited, 1 full) has replaced _ColorRange (0 full, 1 limited): API 4.2
+bool gpu_clips = false;        // there are GPU frames and the calls that tell: API 4.3
 
 struct FreeFrame {
   void operator()(const VSFrame* f) const { vsapi->freeFrame(f); }
@@ -74,8 +80,8 @@ constexpr Format kFormats[] = {
     {cfRGB, stFloat, 32, 0, 0, AV_PIX_FMT_GBRPF32LE},
 };
 
-// FFmpeg's planes are G, B, R, VapourSynth's R, G, B
-int vs_plane(int ffmpeg_plane, const VSVideoFormat& f) { return f.colorFamily == cfRGB ? (ffmpeg_plane + 1) % 3 : ffmpeg_plane; }
+bool on_gpu(VSNode* n) { return gpu_clips && vsapi->getNodeResidency(n) == nrGPU; }
+bool on_gpu(const VSFrame* f) { return gpu_clips && vsapi->getFrameResidency(f) == nrGPU; }
 
 constexpr int kAlign = 64;  // what FFmpeg's SIMD code may expect of planes and strides
 
@@ -97,6 +103,20 @@ AVBufferRef* hold(const VSFrame* f, const uint8_t* data, size_t size) {
 }
 
 const int64_t kTag = 0x53564C41;  // marks our AVFrame::opaque_ref
+
+// What FFmpeg has to know about a frame. `src` travels with it through the graph: the output frame takes over the other
+// properties of its source.
+void describe(AVFrame* f, const VSFrame* src) {
+  if (!(f->opaque_ref = hold(src, reinterpret_cast<const uint8_t*>(&kTag), sizeof(kTag)))) throw Error("out of memory");
+  const VSMap* m = vsapi->getFramePropertiesRO(src);
+  int64_t v = 0;
+  if (prop_int(m, "_Primaries", v)) f->color_primaries = static_cast<AVColorPrimaries>(v);
+  if (prop_int(m, "_Transfer", v)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
+  if (prop_int(m, "_Field", v)) {  // a single field (0 bottom, 1 top): progressive for FFmpeg
+    if (v == 1) f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+  } else if (prop_int(m, "_FieldBased", v) && (v == 1 || v == 2))
+    f->flags |= AV_FRAME_FLAG_INTERLACED | (v == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+}
 
 FramePtr to_ffmpeg(const VSFrame* src, AVPixelFormat fmt) {
   FramePtr f(av_frame_alloc());
@@ -123,26 +143,18 @@ FramePtr to_ffmpeg(const VSFrame* src, AVPixelFormat fmt) {
                           vsapi->getFrameWidth(src, v) * vf.bytesPerSample, rows);
     }
   }
-  // travels with the frame through the graph: the output frame takes over the other properties of its source
-  if (!(f->opaque_ref = hold(src, reinterpret_cast<const uint8_t*>(&kTag), sizeof(kTag)))) throw Error("out of memory");
-
-  const VSMap* m = vsapi->getFramePropertiesRO(src);
-  int64_t v = 0;
-  if (prop_int(m, "_Primaries", v)) f->color_primaries = static_cast<AVColorPrimaries>(v);
-  if (prop_int(m, "_Transfer", v)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
-  if (prop_int(m, "_Field", v)) {  // a single field (0 bottom, 1 top): progressive for FFmpeg
-    if (v == 1) f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
-  } else if (prop_int(m, "_FieldBased", v) && (v == 1 || v == 2))
-    f->flags |= AV_FRAME_FLAG_INTERLACED | (v == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+  describe(f.get(), src);
   return f;
 }
 
-const VSFrame* to_vs(const AVFrame* f, int n, const VSVideoInfo& vi, const lavfi::Fields& fields, VSCore* core) {
+// gpu, copy: for Vulkan frames, else null
+const VSFrame* to_vs(const AVFrame* f, int n, const VSVideoInfo& vi, const lavfi::Fields& fields, GpuCore* gpu,
+                     lavfi::SharedCopy* copy, VSCore* core) {
   const VSFrame* origin = nullptr;
   if (f->opaque_ref && f->opaque_ref->data == reinterpret_cast<const uint8_t*>(&kTag))
     origin = static_cast<const VSFrame*>(av_buffer_get_opaque(f->opaque_ref));
-  VSFrame* dst = vsapi->newVideoFrame(&vi.format, vi.width, vi.height, origin, core);
-  for (int p = 0; p < vi.format.numPlanes; ++p) {
+  VSFrame* dst = gpu ? gpu->write(f, *copy, vi, origin) : vsapi->newVideoFrame(&vi.format, vi.width, vi.height, origin, core);
+  for (int p = 0; !gpu && p < vi.format.numPlanes; ++p) {
     const int v = vs_plane(p, vi.format);
     av_image_copy_plane(vsapi->getWritePtr(dst, v), static_cast<int>(vsapi->getStride(dst, v)), f->data[p], f->linesize[p],
                         vsapi->getFrameWidth(dst, v) * vi.format.bytesPerSample, vsapi->getFrameHeight(dst, v));
@@ -189,16 +201,11 @@ struct NotThere {  // an input frame that has not come yet
 
 // A request for an output frame, between VapourSynth's calls.
 struct Request {
-  std::map<Key, Frame> frames;  // input frames that have come
+  std::map<Key, Frame> frames;  // input frames that have come; null: a GPU frame to be taken in this call, if it is needed
   std::vector<Key> asked;       // and those on their way
   std::vector<Key> taken;       // by the graph, in this call
   lavfi::Trace::Request times{};
   lavfi::Stats stats;
-};
-
-// the `host` of the engine. No request: while the filter is made, when waiting is allowed
-struct Host {
-  Request* request = nullptr;
 };
 
 Frame wait_for(VSNode* node, int64_t n) {
@@ -208,8 +215,78 @@ Frame wait_for(VSNode* node, int64_t n) {
   return f;
 }
 
+Node download(const Node& node, VSCore* core) {
+  const std::unique_ptr<VSMap, void (*)(VSMap*)> in(vsapi->createMap(), [](VSMap* m) { vsapi->freeMap(m); });
+  vsapi->mapSetNode(in.get(), "clip", node.get(), maReplace);
+  const std::unique_ptr<VSMap, void (*)(VSMap*)> out(
+      vsapi->invoke(vsapi->getPluginByID("com.vapoursynth.std", core), "GPUDownload", in.get()), [](VSMap* m) { vsapi->freeMap(m); });
+  if (const char* e = vsapi->mapGetError(out.get())) throw Error(e);
+  return Node(vsapi->mapGetNode(out.get(), "clip", 0, nullptr), FreeNode());
+}
+
+// the `host` of the engine
+struct Host {
+  VSCore* core;
+  // no request: while the filter is made, when waiting is allowed
+  Request* request = nullptr;
+  VSFrameContext* ctx = nullptr;
+  GpuCore* gpu = nullptr;
+  std::map<size_t, Node> downloads{};  // of GPU clips: only a request can have the GPU frames themselves
+
+  // calls use(frame)
+  template <class F>
+  FramePtr input(const Node& node, size_t index, int64_t n, F use) {
+    if (!request) {
+      Node from = node;
+      if (on_gpu(node.get())) {
+        Node& d = downloads[index];
+        if (!d) d = download(node, core);
+        from = d;
+      }
+      return use(wait_for(from.get(), n).get());
+    }
+    const auto it = request->frames.find({index, n});
+    if (it == request->frames.end()) throw NotThere{{index, n}};
+    if (!it->second) it->second.reset(gpu->take(static_cast<int>(n), node.get(), ctx));
+    request->taken.push_back(it->first);
+    return use(it->second.get());
+  }
+};
+
+// The frames of a clip as Vulkan frames; shared by the outputs of a graph.
+class VulkanReader {
+ public:
+  VulkanReader(const lavfi::VulkanDevice& dev, std::shared_ptr<GpuCore> gpu, AVPixelFormat fmt, int width, int height)
+      : gpu_(std::move(gpu)), fmt_(fmt), width_(width), height_(height),
+        frames(dev.frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
+  FramePtr read(const VSFrame* src, VSCore* core) {
+    std::lock_guard<std::mutex> l(m_);
+    if (!on_gpu(src)) return lavfi::VulkanDevice::upload(frames.get(), to_ffmpeg(src, fmt_).get());
+    if (!copy_) copy_ = gpu_->copier(fmt_, width_, height_);
+    FramePtr f = lavfi::VulkanDevice::empty(frames.get());
+    gpu_->read(src, *copy_, f.get());
+    // only the properties go on: the graph may keep many frames
+    VSVideoFormat gray;
+    vsapi->queryVideoFormat(&gray, cfGray, stInteger, 8, 0, 0, core);
+    describe(f.get(), Frame(vsapi->newVideoFrame(&gray, 1, 1, src, core)).get());
+    return f;
+  }
+
+ private:
+  const std::shared_ptr<GpuCore> gpu_;
+  const AVPixelFormat fmt_;
+  const int width_, height_;
+  std::mutex m_;
+  std::unique_ptr<lavfi::SharedCopy> copy_;
+
+ public:
+  const std::shared_ptr<AVBufferRef> frames;
+};
+
 // used: false when the graph reads no video; then only the duration counts
-lavfi::VideoInput video_input(const Node& node, size_t index, bool used) {
+// vulkan: null for frames in system memory
+lavfi::VideoInput video_input(const Node& node, size_t index, bool used, const lavfi::VulkanDevice* vulkan,
+                              const std::shared_ptr<GpuCore>& gpu) {
   const VSVideoInfo& vi = *vsapi->getVideoInfo(node.get());
   if (vi.format.colorFamily == cfUndefined || !vi.width || !vi.height)
     throw Error("clip " + std::to_string(index) + " (counted from 0) changes its format or size: that is not possible here");
@@ -238,21 +315,36 @@ lavfi::VideoInput video_input(const Node& node, size_t index, bool used) {
     av_reduce(&in.sar.num, &in.sar.den, v, w, INT_MAX);
   if (vi.format.colorFamily == cfRGB) in.matrix = AVCOL_SPC_RGB, in.range = AVCOL_RANGE_JPEG;
 
+  if (vulkan && in.format != AV_PIX_FMT_NONE) {
+    std::shared_ptr<VulkanReader> reader;
+    try {
+      reader = std::make_shared<VulkanReader>(*vulkan, gpu, in.format, in.width, in.height);
+    } catch (const Error& e) {
+      throw Error("clip " + std::to_string(index) + " (counted from 0): " + e.what() +
+                  ". Convert it first, e.g. to YUV444P8, or use Filter");
+    }
+    in.format = AV_PIX_FMT_VULKAN;
+    in.hw_frames = reader->frames;
+    in.get = [node, index, reader](int64_t n, void* host) {
+      Host& h = *static_cast<Host*>(host);
+      return h.input(node, index, n, [&](const VSFrame* f) { return reader->read(f, h.core); });
+    };
+    return in;
+  }
   in.get = [node, index, fmt = in.format](int64_t n, void* host) {
-    Request* r = static_cast<Host*>(host)->request;
-    if (!r) return to_ffmpeg(wait_for(node.get(), n).get(), fmt);
-    const auto it = r->frames.find({index, n});
-    if (it == r->frames.end()) throw NotThere{{index, n}};
-    r->taken.push_back(it->first);
-    return to_ffmpeg(it->second.get(), fmt);
+    return static_cast<Host*>(host)->input(node, index, n, [&](const VSFrame* f) { return to_ffmpeg(f, fmt); });
   };
   return in;
 }
 
 class Stream {
  public:
-  Stream(std::unique_ptr<lavfi::VideoEngine> e, std::vector<Node> nodes, VSCore* core)
-      : nodes_(std::move(nodes)), engine_(std::move(e)), plan_(engine_->plan()) {
+  // gpu: null without GPU frames, then no_gpu says why
+  Stream(std::unique_ptr<lavfi::VideoEngine> e, std::vector<Node> nodes, std::shared_ptr<GpuCore> gpu,
+         const std::string& no_gpu, VSCore* core)
+      : nodes_(std::move(nodes)), gpu_(std::move(gpu)), engine_(std::move(e)), plan_(engine_->plan()) {
+    const bool vulkan = engine_->format() == AV_PIX_FMT_VULKAN;
+    const AVPixelFormat format = vulkan ? engine_->sw_format() : engine_->format();
     vi_.width = engine_->width();
     vi_.height = engine_->height();
     AVRational fps;  // VapourSynth takes reduced fractions only
@@ -261,12 +353,21 @@ class Stream {
     vi_.fpsDen = fps.den;
     vi_.numFrames = static_cast<int>(engine_->frames());
     for (const Format& f : kFormats)
-      if (f.av == engine_->format()) vsapi->queryVideoFormat(&vi_.format, f.family, f.type, f.bits, f.sub_w, f.sub_h, core);
+      if (f.av == format) vsapi->queryVideoFormat(&vi_.format, f.family, f.type, f.bits, f.sub_w, f.sub_h, core);
+    if (vulkan) {
+      const std::string name = av_get_pix_fmt_name(format);
+      if (!vi_.format.numPlanes)
+        throw Error("the graph ends in Vulkan frames of the format " + name +
+                    ", which VapourSynth does not have: end it with libplacebo=format=yuv420p (or another planar format) or hwdownload,format=" + name);
+      if (!gpu_) throw Error("the graph ends in Vulkan frames: " + no_gpu + ". End it with hwdownload,format=" + name);
+      copy_ = gpu_->copier(format, vi_.width, vi_.height);
+    }
     VSCoreInfo info;
     vsapi->getCoreInfo(core, &info);
     // about as many requests as threads are under way
-    const int64_t bytes = av_image_get_buffer_size(engine_->format(), vi_.width, vi_.height, 1);
-    engine_->keep_unused(std::min<int64_t>(int64_t{2} * info.numThreads, (int64_t{1} << 30) / std::max<int64_t>(bytes, 1)));
+    const int64_t bytes = av_image_get_buffer_size(format, vi_.width, vi_.height, 1);
+    const int64_t most = int64_t{vulkan ? 256 : 1024} << 20;
+    engine_->keep_unused(std::min<int64_t>(int64_t{2} * info.numThreads, most / std::max<int64_t>(bytes, 1)));
   }
 
   std::shared_ptr<lavfi::Trace> log;
@@ -277,8 +378,9 @@ class Stream {
     std::vector<VSFilterDependency> deps;
     for (const auto& i : plan_.inputs) deps.push_back({nodes_[i.clip].get(), rpGeneral});
     source_ = deps.empty();
-    return vsapi->createVideoFilter2(name, &vi_, get_frame, free, source_ ? fmUnordered : fmParallelRequests, deps.data(),
-                                     static_cast<int>(deps.size()), this, core);
+    const int mode = source_ ? fmUnordered : fmParallelRequests, n = static_cast<int>(deps.size());
+    if (copy_) return vsapi->createVideoFilterEx2(name, &vi_, get_frame, free, mode, ffGPUOutput, deps.data(), n, this, core);
+    return vsapi->createVideoFilter2(name, &vi_, get_frame, free, mode, deps.data(), n, this, core);
   }
 
  private:
@@ -327,6 +429,10 @@ class Stream {
 
   bool go_on(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
     for (const Key& k : r.asked) {
+      if (on_gpu(nodes_[k.first].get())) {
+        r.frames[k];
+        continue;
+      }
       const int i = static_cast<int>(k.second);
       if (const VSFrame* f = vsapi->getFrameFilter(i, nodes_[k.first].get(), ctx)) r.frames[k] = Frame(f);
       vsapi->releaseFrameEarly(nodes_[k.first].get(), i, ctx);  // r has it
@@ -336,7 +442,7 @@ class Stream {
     if (r.times.fetched == Clock::time_point{}) r.times.fetched = r.times.locked = now;
 
     engine_->stats = {};
-    Host host{&r};
+    Host host{core, &r, ctx, gpu_.get()};
     FramePtr f;
     std::vector<Key> want;
     try {
@@ -358,11 +464,13 @@ class Stream {
       if (!engine_->started_late())
         for (const Key& k : r.taken) r.frames.erase(k);
       r.taken.clear();
+      for (auto& [k, waiting] : r.frames)
+        if (!waiting) waiting.reset(gpu_->take(static_cast<int>(k.second), nodes_[k.first].get(), ctx));
       ask(want, r, ctx);
       return false;
     }
     r.times.made = Clock::now();
-    out = to_vs(f.get(), n, vi_, fields, core);
+    out = to_vs(f.get(), n, vi_, fields, copy_ ? gpu_.get() : nullptr, copy_.get(), core);
     r.times.done = Clock::now();
     if (log) log->add(log_number, r.times, r.stats);
     return true;
@@ -385,6 +493,8 @@ class Stream {
   }
 
   std::vector<Node> nodes_;
+  std::shared_ptr<GpuCore> gpu_;
+  std::unique_ptr<lavfi::SharedCopy> copy_;  // of the output, when that is on the GPU
   std::unique_ptr<lavfi::VideoEngine> engine_;
   VSVideoInfo vi_{};
   bool source_ = false;
@@ -395,8 +505,7 @@ class Stream {
 // Arguments that were not given are left alone.
 bool arg(const VSMap* in, const char* key, int64_t& v) { return prop_int(in, key, v); }
 
-lavfi::Options options(const VSMap* in) {
-  lavfi::Options o;
+void options(const VSMap* in, lavfi::Options& o) {
   int64_t v = 0;
   int err = 0;
   int lengths = 0;
@@ -425,21 +534,35 @@ lavfi::Options options(const VSMap* in) {
     if (v < 0 || v > INT_MAX) throw Error("threads must not be negative");
     o.threads = static_cast<int>(v);
   }
-  return o;
 }
 
-void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* api) {
+struct Function {
+  const char* name;
+  bool vulkan;  // the graph's inputs and outputs are Vulkan frames
+};
+Function kFilter{"Filter", false}, kSource{"Source", false}, kFilterVk{"FilterVk", true}, kSourceVk{"SourceVk", true};
+
+void VS_CC create(const VSMap* in, VSMap* out, void* function, VSCore* core, const VSAPI* api) {
   vsapi = api;
   int err = 0;
   const std::string graph = vsapi->mapGetData(in, "graph", 0, nullptr);
-  const bool source = vsapi->mapNumElements(in, "clips") < 0;
-  const char* name = source ? "Source" : "Filter";
+  const auto [name, on_vulkan] = *static_cast<const Function*>(function);
   try {
     std::vector<Node> nodes;
     for (int i = 0; i < vsapi->mapNumElements(in, "clips"); ++i) nodes.emplace_back(vsapi->mapGetNode(in, "clips", i, nullptr), FreeNode());
 
-    lavfi::Options opt = options(in);
+    lavfi::Options opt;
+    if (on_vulkan) opt.cache = 6;
+    options(in, opt);
     std::shared_ptr<lavfi::VulkanDevice> vulkan;
+    std::shared_ptr<GpuCore> gpu;
+    std::string no_gpu;
+    if (on_vulkan) {
+      gpu = GpuCore::get(core, vsapi, no_gpu);
+      vulkan = gpu ? gpu->device : lavfi::VulkanDevice::get();
+      for (Node& n : nodes)
+        if (!gpu && on_gpu(n.get())) n = download(n, core);
+    }
     opt.hw_device = [vulkan]() mutable {
       if (!vulkan) vulkan = lavfi::VulkanDevice::get();
       return vulkan->ref();
@@ -454,7 +577,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     if (std::count(shape.outputs.begin(), shape.outputs.end(), AVMEDIA_TYPE_AUDIO))
       throw Error("the graph gives sound: only pictures are supported under VapourSynth");
     std::vector<lavfi::Clip> inputs(nodes.size());
-    for (size_t i = 0; i < nodes.size(); ++i) inputs[i].video = video_input(nodes[i], i, shape.reads_video);
+    for (size_t i = 0; i < nodes.size(); ++i) inputs[i].video = video_input(nodes[i], i, shape.reads_video, on_vulkan ? vulkan.get() : nullptr, gpu);
     std::vector<bool> single;  // clips of single fields
     for (size_t i = 0; i < nodes.size(); ++i) {
       int64_t v = 0;
@@ -462,14 +585,15 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     }
     const std::vector<lavfi::Fields> fields = lavfi::fields_of(graph, single);
     std::vector<AVPixelFormat> formats;
+    if (on_vulkan) formats.push_back(AV_PIX_FMT_VULKAN);
     for (const Format& f : kFormats) formats.push_back(f.av);
 
-    Host host;
+    Host host{core};
     std::vector<std::unique_ptr<Stream>> streams;  // all of them before the first node: an error leaves nothing behind
     for (size_t i = 0; i < shape.outputs.size(); ++i) {
       auto engine = std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, formats, opt, &host);
       const std::string what = "video, " + engine->settings();
-      streams.push_back(std::make_unique<Stream>(std::move(engine), nodes, core));
+      streams.push_back(std::make_unique<Stream>(std::move(engine), nodes, gpu, no_gpu, core));
       if (!fields.empty()) streams.back()->fields = fields[std::min(i, fields.size() - 1)];
       if (log) streams.back()->log = log, streams.back()->log_number = log->add_filter(what);
     }
@@ -480,7 +604,13 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
       vsapi->mapConsumeNode(out, "clip", node, maAppend);
     }
   } catch (const std::exception& e) {
-    vsapi->mapSetError(out, (std::string(name) + ": " + e.what()).c_str());
+    const char* hint = "";
+    if (!on_vulkan && graph.find("_vulkan") != std::string::npos)
+      hint = "\n(filters on Vulkan frames: use FilterVk or SourceVk, or put them between hwupload and hwdownload,format=...)";
+    else if (on_vulkan && std::strstr(e.what(), "Impossible to convert"))
+      hint = "\n(FFmpeg does not convert Vulkan frames by itself: do the clips differ in format, _Matrix or _Range? Is a "
+             "filter in the graph that does not work on Vulkan frames?)";
+    vsapi->mapSetError(out, (std::string(name) + ": " + e.what() + hint).c_str());
   }
 }
 
@@ -496,11 +626,16 @@ void VS_CC version(const VSMap*, VSMap* out, void*, VSCore*, const VSAPI* api) {
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* api) {
   new_range = api->getAPIVersion() >= VS_MAKE_VERSION(4, 2);
-  api->configPlugin("com.emcodem.avslavfi", "lavfi", "FFmpeg filter graphs", VS_MAKE_VERSION(0, 1), VAPOURSYNTH_API_VERSION, 0,
-                    plugin);
+  gpu_clips = api->getAPIVersion() >= VS_MAKE_VERSION(4, 3);
+  // the members of newer APIs are not touched in an older VapourSynth
+  api->configPlugin("com.emcodem.avslavfi", "lavfi", "FFmpeg filter graphs", VS_MAKE_VERSION(0, 1),
+                    gpu_clips ? VS_MAKE_VERSION(4, 3) : VS_MAKE_VERSION(4, 0), 0, plugin);
 #define COMMON "frames:int:opt;count:int:opt;cache:int:opt;threads:int:opt;duration:float:opt;log:data:opt;"
-  api->registerFunction("Filter", "clips:vnode[];graph:data;preroll:int:opt;" COMMON, "clip:vnode[];", create, nullptr, plugin);
-  api->registerFunction("Source", "graph:data;" COMMON, "clip:vnode[];", create, nullptr, plugin);
+  api->registerFunction("Filter", "clips:vnode[];graph:data;preroll:int:opt;" COMMON, "clip:vnode[];", create, &kFilter, plugin);
+  api->registerFunction("Source", "graph:data;" COMMON, "clip:vnode[];", create, &kSource, plugin);
+  api->registerFunction("FilterVk", gpu_clips ? "clips:vnode[]:all;graph:data;preroll:int:opt;" COMMON : "clips:vnode[];graph:data;preroll:int:opt;" COMMON,
+                        gpu_clips ? "clip:vnode[]:all;" : "clip:vnode[];", create, &kFilterVk, plugin);
+  api->registerFunction("SourceVk", "graph:data;" COMMON, gpu_clips ? "clip:vnode[]:all;" : "clip:vnode[];", create, &kSourceVk, plugin);
 #undef COMMON
   api->registerFunction("Version", "", "version:data;", version, nullptr, plugin);
 }

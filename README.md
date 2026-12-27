@@ -129,13 +129,22 @@ core.lavfi.Source("testsrc2=s=1920x1080:r=25", frames=500)
 core.lavfi.Filter(clip, "hqdn3d,unsharp")
 core.lavfi.Filter([a, b], "[0:v][1:v]overlay=10:20")
 c, d = core.lavfi.Filter(clip, "split[a][b];[a]hflip[c];[b]vflip[d]")
+
+core.lavfi.FilterVk(clip.std.GPUUpload(), "bwdif_vulkan=1").std.GPUDownload()   # Vulkan filters on GPU frames, R82
 ```
 
 Tested with R81 and R82. Arguments, seeking and length are as described above; `Filter` is `Lavfi`, `Source` is `LavfiSource`,
-`Version` is `LavfiVersion`.
+`Version` is `LavfiVersion`. `FilterVk` and `SourceVk` take the same arguments; the default of `cache` is 6.
 
 - No sound yet: a graph with a sound input or output gives an error.
-- No GPU frames: Vulkan filters work between `hwupload` and `hwdownload,format=...`.
+- **GPU frames** (`FilterVk`, `SourceVk`): the graph works on Vulkan frames. GPU clips stay on the GPU, CPU clips are
+  uploaded, both kinds can be mixed. An output that ends as Vulkan frames is a GPU clip (`gpu_resident`), one that ends with
+  `hwdownload,format=...` a CPU clip. Example: [samples/14_vapoursynth_gpu.vpy](samples/14_vapoursynth_gpu.vpy).
+  - GPU clips need R82 with API 4.3. With other versions `FilterVk` takes and gives CPU clips only: end the graph with
+    `hwdownload,format=...`.
+  - Formats: Gray, YUV 4:2:0, 4:2:2, 4:4:4 and RGB, as far as FFmpeg has Vulkan frames of them (not 9 bit, 4:1:1, 4:1:0,
+    4:4:0). Frames that end as nv12, p010 or rgba need `libplacebo=format=yuv420p` or `hwdownload,format=...` at the end.
+  - `Filter` runs Vulkan filters between `hwupload` and `hwdownload,format=...`, as before.
 - Formats: Gray, YUV (4:2:0, 4:2:2, 4:4:4, with 8 bit also 4:1:1, 4:1:0, 4:4:0) and RGB with 8 to 16 bit, Gray and RGB in 32 bit
   float. Not float YUV, nor half float. Alpha is dropped.
 - Clips have to keep one format and size.
