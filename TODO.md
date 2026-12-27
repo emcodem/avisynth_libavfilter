@@ -54,6 +54,8 @@ not needed here: its bridge converts GPU frames of R82 itself. To do:
 
 - GPU resets (`nvlddmkm` event 153, "device lost") when 8 threads make and drop Vulkan filters at the same time, with `Filter`
   and `hwupload` as well as with `FilterVk`. Not seen when one thread at a time made the filters (3 runs). Cause unknown.
+  A guess, not tested: `mvgpu_frames.h` says that some NVIDIA drivers lose the device when new shader code arrives while a
+  queue runs, and mvtools stops its GPU work for that. FFmpeg does not. AviSynth would be affected too, and `FrameEval`.
   Reproduce it only on a test machine: the reset hits every program that uses the GPU.
 - The memory of FFmpeg's own Vulkan frames is not declared to VapourSynth, only the imported memory is.
 - A new VapourSynth API version needs a new build with its `VSVulkan4.h`: the plugin uses GPU frames with API 4.3 only.
