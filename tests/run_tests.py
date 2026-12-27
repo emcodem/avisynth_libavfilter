@@ -538,9 +538,21 @@ CASES.update({
 })
 
 
-# ---- Vulkan. The token frames need the mvtools plugins (MVTOOLS_DIR).
-MVT = pathlib.Path(os.environ.get("MVTOOLS_DIR", r"C:\dev\mvtools\release\mvtools_gpu_qtgmc_2026-12-24\plugins"))
-MV = f'LoadPlugin("{MVT}\\mvtools2.dll")\nLoadPlugin("{MVT}\\cudafilters.dll")\n'
+# ---- Vulkan. The token frames need mvtools plugins with the public GPU interface (MVTOOLS_DIR).
+MVT = pathlib.Path(os.environ.get("MVTOOLS_DIR", r"C:\dev\wt_splatvk\build_vk\bin"))
+OLD_MVT = pathlib.Path(r"C:\dev\mvtools\release\mvtools_gpu_qtgmc_2026-12-24\plugins")  # a release without that interface
+
+
+def load_mvtools(folder):
+    return f'LoadPlugin("{folder}\\mvtools2.dll")\nLoadPlugin("{folder}\\cudafilters.dll")\n'
+
+
+def public_api(folder):
+    f = folder / "mvtools_gpu.dll"
+    return f.exists() and b"mvgpu_get_api" in f.read_bytes()
+
+
+MV = load_mvtools(MVT)
 
 
 def vk_ref(name, graph, fmt, out, clips=1):
@@ -553,6 +565,18 @@ def vk_ref(name, graph, fmt, out, clips=1):
     if rc:
         raise RuntimeError("reference: " + err)
     return md5s(text)
+
+
+def vk_like(name, script, reference):
+    """token frames against a script of the CPU"""
+    _, want, err = avs(name + "_ref", reference)
+    rc, got, err2 = avs(name, MV + script)
+    return None if want and got == want else f"{len(got)} frames, expected {len(want)}: {err.strip()} {err2.strip()}"
+
+
+def alpha(fmt):  # a picture in the alpha plane too
+    return (f'LavfiSource("testsrc2=s=320x240:r=25,format=gbrp,split[a][b];[b]negate,format=gray[m];[a][m]alphamerge,format={fmt}", '
+            f'frames={N})')
 
 
 def vk(name, graph, call, fmt="yuv420p", out=None, clips=1, env=None, pick=None):
@@ -568,10 +592,19 @@ def vk(name, graph, call, fmt="yuv420p", out=None, clips=1, env=None, pick=None)
 BLUR = "hflip_vulkan,avgblur_vulkan"  # (not gblur_vulkan: FFmpeg itself gives a wrong picture now and then)
 TOK = 'a.CudaUpload().LavfiVk("{g}").CudaDownload()'
 CASES.update({f"vk_fmt_{f}": (lambda f: lambda n: vk(n, "hflip_vulkan", TOK, f))(f) for f in (
-    "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "yuv420p12le", "yuv420p16le", "yuv444p16le", "gray")})
+    "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "yuv420p12le", "yuv420p16le", "yuv444p16le", "gray",
+    "gray10le", "gray16le", "grayf32le", "gbrp", "gbrp10le", "gbrp12le", "gbrp14le", "gbrp16le", "gbrpf32le")})
+CASES.update({f"vk_fmt_{f}": (lambda f: lambda n: vk_like(n, alpha(f) + '.CudaUpload().LavfiVk("hflip_vulkan").CudaDownload()',
+                                                         alpha(f) + '.Lavfi("hflip")'))(f) for f in (
+    "gbrap", "gbrap16le", "gbrapf32le", "yuva420p", "yuva422p10le", "yuva444p16le")})
 CASES.update({
     "vk_normal_in": lambda n: vk(n, BLUR, 'a.LavfiVk("{g}").CudaDownload()'),
     "vk_normal_out": lambda n: vk(n, BLUR, 'a.CudaUpload().LavfiVk("{g},hwdownload,format=yuv420p")'),
+    # one way only: a wrong order of the planes would cancel out on the way back
+    "vk_rgb_in": lambda n: vk(n, "hflip_vulkan", 'a.LavfiVk("{g}").CudaDownload()', "gbrp"),
+    "vk_rgb_out": lambda n: vk(n, "hflip_vulkan", 'a.CudaUpload().LavfiVk("{g},hwdownload,format=gbrp")', "gbrp"),
+    "vk_alpha_in": lambda n: vk_like(n, alpha("gbrap") + '.LavfiVk("hflip_vulkan").CudaDownload()', alpha("gbrap") + '.Lavfi("hflip")'),
+    "vk_alpha_out": lambda n: vk_like(n, alpha("gbrap") + '.CudaUpload().LavfiVk("hflip_vulkan,hwdownload,format=gbrap")', alpha("gbrap") + '.Lavfi("hflip")'),
     "vk_in_lavfi": lambda n: vk(n, BLUR, 'a.Lavfi("hwupload,{g},hwdownload,format=yuv420p")'),
     "vk_chain": lambda n: vk(n, "hflip_vulkan,avgblur_vulkan,vflip_vulkan",
                              'a.LavfiVk("hflip_vulkan").LavfiVk("avgblur_vulkan").LavfiVk("vflip_vulkan").CudaDownload()'),
@@ -584,6 +617,15 @@ CASES.update({
     # pictures dropped by mvtools and made again, on both sides
     "vk_evicted": lambda n: vk(n, BLUR, 'v = a.CudaUpload().LavfiVk("{g}")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
                                env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
+    "vk_evicted_rgb": lambda n: vk(n, "hflip_vulkan", 'v = a.CudaUpload().LavfiVk("{g}")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
+                                   "gbrp", env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
+    # the luma of token frames that have the chroma too
+    "vk_luma": lambda n: vk_like(n, src("yuv420p") + '.CudaUpload().ConvertToY8().LavfiVk("hflip_vulkan").CudaDownload()',
+                                 src("yuv420p") + '.ConvertToY8().Lavfi("hflip")'),
+    # without mvtools first, then with it, in one process
+    "vk_late_mvtools": lambda n: None if (g := avs(n, f'a = {src("yuv420p")}\ntry {{ a.LavfiVk("hflip_vulkan")\nx = "no error" }} catch (e) {{ x = e }}\n'
+                                                      f'Assert(FindStr(x, "was not found") > 0, x)\n{MV}a.LavfiVk("hflip_vulkan").CudaDownload()'))[1]
+                       == ref(n, "yuv420p", "hflip", ONE, "yuv420p") else g[2] or "wrong pictures",
     "pf_vk": lambda n: threaded(n, MV + src("yuv420p") + '.CudaUpload().LavfiVk("avgblur_vulkan").LavfiVk("hflip_vulkan").CudaDownload()', restarts=0),
     "pf_vk_evicted": lambda n: threaded(n, MV + f'a={src("yuv420p")}\nv = a.CudaUpload().LavfiVk("avgblur_vulkan")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
                                         env={"MVCUDA_CACHE_MB": "1"}),
@@ -592,14 +634,24 @@ CASES.update({
     "vk_props": lambda n: prop(n, MV + src("yuv420p") + '.propSet("_Matrix", 1).propSet("mine", 7).CudaUpload()\nLavfiVk("hflip_vulkan").CudaDownload()',
                                'String(propGetInt("_Matrix")) + String(propGetInt("mine"))', lambda l: set(l) == {"17"}),
     "err_vk_token_in": lambda n: error(n, MV + src("yuv420p") + '.CudaUpload().Lavfi("hflip")', "CudaDownload()"),
+    "err_vk_token_in_rgb": lambda n: error(n, MV + src("gbrp") + '.CudaUpload().Lavfi("hflip")', "CudaDownload()"),
+    "err_vk_token_in_packed": lambda n: error(n, MV + src("bgra") + '.CudaUpload().Lavfi("hflip")', "CudaDownload()"),
     "err_vk_hint": lambda n: error(n, src("yuv420p") + '.Lavfi("hflip_vulkan")', "use LavfiVk"),
-    "err_vk_rgb": lambda n: error(n, MV + src("gbrp") + '.LavfiVk("hflip_vulkan")', "cannot hold the format"),
-    "err_vk_no_mvtools": lambda n: error(n, src("yuv420p") + '.LavfiVk("hflip_vulkan")', "mvtools_gpu.dll was not found"),
+    "err_vk_packed": lambda n: error(n, MV + src("bgra") + '.LavfiVk("hflip_vulkan")', "cannot hold the format"),
+    "err_vk_no_mvtools": lambda n: error(n, src("yuv420p") + '.LavfiVk("hflip_vulkan")', "mvtools_gpu was not found"),
     "vk_no_mvtools": lambda n: None if len((g := avs(n, src("yuv420p") + '.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")'))[1]) == N else g[2],
 })
-if not (MVT / "mvtools2.dll").exists():
-    print(f"SKIPPED: the tests of token frames, no mvtools in {MVT}")
+if not public_api(MVT):
+    print(f"SKIPPED: the tests of token frames, no mvtools with the public GPU interface in {MVT} (set MVTOOLS_DIR)")
     CASES = {k: v for k, v in CASES.items() if "vk_" not in k or k in ("vk_in_lavfi", "err_vk_hint", "err_vk_no_mvtools", "vk_no_mvtools")}
+if (OLD_MVT / "mvtools2.dll").exists():
+    CASES.update({
+        "err_vk_old_mvtools": lambda n: error(n, load_mvtools(OLD_MVT) + src("yuv420p") + '.LavfiVk("hflip_vulkan")', "mvtools_gpu is too old"),
+        "vk_old_mvtools": lambda n: None if (g := avs(n, load_mvtools(OLD_MVT) + src("yuv420p") + '.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")'))[1]
+                          == ref(n, "yuv420p", "hflip", ONE, "yuv420p") else g[2] or "wrong pictures",
+    })
+else:
+    print(f"SKIPPED: the tests with an old mvtools, none in {OLD_MVT}")
 
 
 try:
