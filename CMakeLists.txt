@@ -11,13 +11,13 @@ endif()
 
 add_library(lavfi_core STATIC src/core/engine.cpp src/core/engine.h src/core/fields.cpp src/core/fields.h src/core/decode.cpp src/core/decode.h src/core/lookback.cpp src/core/lookback.h
   src/core/trace.cpp src/core/trace.h
-  src/gpu/mvtools_gpu.cpp src/gpu/mvtools_gpu.h src/gpu/vulkan.cpp src/gpu/vulkan.h)
+  src/gpu/mvtools.cpp src/gpu/mvtools.h src/gpu/vulkan.cpp src/gpu/vulkan.h src/gpu/vulkan_internal.h)
 target_include_directories(lavfi_core PUBLIC src)
-target_include_directories(lavfi_core SYSTEM PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_include_directories(lavfi_core SYSTEM PRIVATE "${VULKAN_INCLUDE_DIR}" PUBLIC third_party/mvtools)
 target_link_libraries(lavfi_core PUBLIC ffmpeg_libs)
 
 add_library(avslavfi MODULE src/avs/plugin.cpp src/vs/plugin.cpp)
-target_include_directories(avslavfi SYSTEM PRIVATE third_party/avisynth third_party/vapoursynth)
+target_include_directories(avslavfi SYSTEM PRIVATE third_party/avisynth third_party/vapoursynth "${VULKAN_INCLUDE_DIR}")
 target_compile_definitions(avslavfi PRIVATE PLUGIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(avslavfi PRIVATE lavfi_core)
 

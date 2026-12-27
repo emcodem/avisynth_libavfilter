@@ -11,6 +11,7 @@
 #include "core/engine.h"
 #include "core/fields.h"
 #include "core/trace.h"
+#include "gpu/mvtools.h"
 #include "gpu/vulkan.h"
 
 extern "C" {
@@ -107,10 +108,12 @@ bool prop_int(const AVSMap* m, const char* key, int64_t& v, IScriptEnvironment* 
 
 const int64_t kTag = 0x4956414C;  // marks our AVFrame::opaque_ref
 
-bool is_token(const PVideoFrame& f, const VideoInfo& vi, lavfi::TokenHeader& h) {
-  if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < static_cast<int>(sizeof(h))) return false;
-  std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
-  return h.magic == lavfi::kTokenMagic;
+// the plane with mvtools' mark
+int mark_plane(const VideoInfo& vi) { return !vi.IsPlanar() ? DEFAULT_PLANE : vi.IsRGB() ? PLANAR_R : PLANAR_Y; }
+
+bool is_token(const PVideoFrame& f, const VideoInfo& vi, MvgpuFrame& t) {
+  const int p = mark_plane(vi);
+  return lavfi::read_mark(f->GetReadPtr(p), static_cast<size_t>(f->GetRowSize(p)), t);
 }
 
 // what an AviSynth frame says besides its pixels
@@ -199,21 +202,25 @@ struct Host {
 
 FramePtr to_ffmpeg(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
                    IScriptEnvironment* env) {
-  lavfi::TokenHeader h;
+  MvgpuFrame h;
   if (is_token(src, vi, h))
     throw Error("an input clip has GPU token frames: use LavfiVk, or put CudaDownload() in front of Lavfi");
   return wrap(src, clip, vi, fmt, n, env);
 }
 
-// token: write only this header instead of pixels
-PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const lavfi::TokenHeader* token, IScriptEnvironment* env) {
+// token: write only this mark instead of pixels
+PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const MvgpuFrame* token, IScriptEnvironment* env) {
   const PVideoFrame* origin = nullptr;
   if (f->opaque_ref && f->opaque_ref->data == reinterpret_cast<const uint8_t*>(&kTag))
     origin = static_cast<const PVideoFrame*>(av_buffer_get_opaque(f->opaque_ref));
   PVideoFrame source = origin ? *origin : PVideoFrame();
   PVideoFrame dst = origin ? env->NewVideoFrameP(vi, &source) : env->NewVideoFrame(vi);
   const Planes pl = planes_of(vi);
-  if (token) std::memcpy(dst->GetWritePtr(PLANAR_Y), token, sizeof(*token));
+  if (token) {
+    const int p = mark_plane(vi);
+    if (lavfi::mvtools().frame_write(dst->GetWritePtr(p), static_cast<size_t>(dst->GetRowSize(p)), token))
+      throw Error("the frame cannot hold mvtools' mark");
+  }
   for (int p = 0; p < pl.count && !token; ++p) {
     BYTE* d = dst->GetWritePtr(pl.id[p]);
     const int pitch = dst->GetPitch(pl.id[p]), rows = dst->GetHeight(pl.id[p]);
@@ -270,7 +277,7 @@ class VulkanReader {
       : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height),
         frames(dev_->frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
   FramePtr read(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
-    lavfi::TokenHeader h;
+    MvgpuFrame h;
     const bool token = is_token(src, vi, h);
     std::unique_lock<std::mutex> l(m_);  // one at a time; other requests can run the graph meanwhile
     if (!token) return lavfi::VulkanDevice::upload(frames.get(), wrap(src, clip, vi, fmt_, n, env).get());
@@ -408,7 +415,7 @@ class VideoStream {
  public:
   explicit VideoStream(std::unique_ptr<lavfi::VideoEngine> e) : engine_(std::move(e)), plan_(engine_->plan()) {}
   ~VideoStream() {
-    if (producer_) lavfi::MvtoolsGpu::get().producer_unregister(producer_);  // no regenerate() runs after this
+    if (producer_) lavfi::mvtools().producer_destroy(producer_);  // no regenerate() runs after this
   }
   VideoStream(const VideoStream&) = delete;
   VideoStream& operator=(const VideoStream&) = delete;
@@ -435,7 +442,8 @@ class VideoStream {
   // output on the GPU: token frames
   void share(std::shared_ptr<lavfi::VulkanDevice> dev) {
     exchange_ = lavfi::TokenExchange::create(std::move(dev), engine_->sw_format(), engine_->width(), engine_->height());
-    producer_ = lavfi::MvtoolsGpu::get().producer_register(regenerate, this);
+    producer_ = lavfi::mvtools().producer_create(regenerate, this);
+    if (!producer_) throw Error("mvtools did not accept the filter");
   }
   void use_inputs(std::vector<lavfi::Clip> inputs) { inputs_ = std::move(inputs); }  // the engine's, to fetch ahead
 
@@ -446,7 +454,7 @@ class VideoStream {
     r.fetched = Clock::now();
     turn.wait();
     r.locked = Clock::now();
-    lavfi::TokenHeader h;
+    MvgpuFrame h;
     const FramePtr f = run(n, env, exchange_ ? &h : nullptr);
     const lavfi::Stats stats = engine_->stats;
     r.made = Clock::now();
@@ -531,7 +539,7 @@ class VideoStream {
   };
 
   // only for the one whose turn it is
-  FramePtr run(int64_t n, IScriptEnvironment* env, lavfi::TokenHeader* token) {
+  FramePtr run(int64_t n, IScriptEnvironment* env, MvgpuFrame* token) {
     Host host{env, &ready_};
     engine_->stats = {};
     const AVFrame* f = engine_->get(n, &host);
@@ -551,7 +559,7 @@ class VideoStream {
   }
 
   // mvtools dropped the picture of a token and wants it again
-  static int regenerate(void* user, int n, void* env, lavfi::TokenHeader* out) {
+  static int regenerate(void* user, int32_t n, void* env, MvgpuFrame* out) {
     try {
       auto& s = *static_cast<VideoStream*>(user);
       lavfi::Trace::Request r{'R', n, Clock::now(), {}, {}, {}, {}};
@@ -564,13 +572,13 @@ class VideoStream {
       s.log.add(r, s.engine_->stats);
       return 0;
     } catch (...) {
-      return -2;
+      return MVGPU_E_DEVICE;
     }
   }
 
   const std::unique_ptr<lavfi::VideoEngine> engine_;
   std::unique_ptr<lavfi::TokenExchange> exchange_;
-  unsigned long long producer_ = 0;
+  uint64_t producer_ = 0;
   std::vector<lavfi::Clip> inputs_;
   ReadyFrames ready_;
 
@@ -695,7 +703,10 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
     if (trace) stream.log = {trace, trace->add_filter(what)};
   };
   std::shared_ptr<lavfi::VulkanDevice> vulkan;
-  if (on_gpu) vulkan = lavfi::VulkanDevice::get();
+  if (on_gpu) {
+    lavfi::GpuId gpu;
+    vulkan = lavfi::VulkanDevice::get(lavfi::mvtools_gpu(gpu) ? &gpu : nullptr);
+  }
   opt.hw_device = [vulkan]() mutable {
     if (!vulkan) vulkan = lavfi::VulkanDevice::get();
     return vulkan->ref();

@@ -1,14 +1,15 @@
-// FFmpeg's Vulkan device, and copies between its frames and the token frames of mvtools on the GPU.
+// FFmpeg's Vulkan device, and copies between its frames and memory that another Vulkan device of the same GPU made.
 #pragma once
 
 #include "core/engine.h"
-#include "gpu/mvtools_gpu.h"
 
 extern "C" {
 #include <libavutil/buffer.h>
 }
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace lavfi {
 
@@ -17,31 +18,53 @@ struct BufferUnref {
 };
 using BufferPtr = std::unique_ptr<AVBufferRef, BufferUnref>;
 
-// One device per process while any filter uses it.
+struct GpuId {
+  unsigned char uuid[16];  // VkPhysicalDeviceIDProperties::deviceUUID
+  std::string name;
+};
+
+// One device per GPU and process while any filter uses it.
 class VulkanDevice {
  public:
-  static std::shared_ptr<VulkanDevice> get();
+  // null: any GPU
+  static std::shared_ptr<VulkanDevice> get(const GpuId* gpu = nullptr);
   virtual ~VulkanDevice() = default;
   virtual AVBufferRef* ref() const = 0;  // AVHWDeviceContext
   // a pool of Vulkan frames for pictures of this format
   BufferPtr frames(AVPixelFormat sw_format, int width, int height) const;
   // a system memory frame -> a new Vulkan frame of the pool (with the properties of the other)
   static FramePtr upload(AVBufferRef* frames, const AVFrame* f);
+  // a new frame of the pool, without a picture
+  static FramePtr empty(AVBufferRef* frames);
 };
 
-// the token format of pictures; false when tokens cannot hold them (RGB, alpha, float, too narrow, ...)
-bool token_format(AVPixelFormat sw_format, int width, int height, TokenFormat& f);
+// A plane in memory that was exported as an opaque handle.
+struct SharedPlane {
+  uint64_t memory_id;  // of the allocation: never used twice by its owner
+  void* handle;        // stays the caller's
+  uint64_t memory_size;
+  uint32_t memory_type;
+  uint64_t offset;
+  uint32_t pitch;
+};
 
-// Copies pictures of one format through a buffer that both devices see. Returns when the GPU has finished.
-// One call at a time.
-class TokenExchange {
+// Memory of one other device, imported here; kept for the next frames.
+class SharedMemory {
  public:
-  static std::unique_ptr<TokenExchange> create(std::shared_ptr<VulkanDevice> dev, AVPixelFormat sw_format, int width,
-                                               int height);
-  virtual ~TokenExchange() = default;
-  virtual TokenHeader to_token(const AVFrame* vulkan_frame, unsigned long long producer, int n) = 0;
-  // host: for the producer of a token that has to be made again
-  virtual FramePtr from_token(const TokenHeader& h, AVBufferRef* frames, void* host) = 0;
+  static std::shared_ptr<SharedMemory> create(std::shared_ptr<VulkanDevice> dev);
+  virtual ~SharedMemory() = default;
+  virtual uint64_t bytes() const = 0;  // imported now
+};
+
+// Copies pictures of one format between Vulkan frames and shared planes (in FFmpeg's order). Returns when the GPU has
+// finished. One call at a time.
+class SharedCopy {
+ public:
+  static std::unique_ptr<SharedCopy> create(std::shared_ptr<SharedMemory> memory, AVPixelFormat sw_format, int width,
+                                            int height);
+  virtual ~SharedCopy() = default;
+  virtual void read(const SharedPlane planes[4], AVFrame* to) = 0;
+  virtual void write(const AVFrame* from, const SharedPlane planes[4]) = 0;
 };
 
 }  // namespace lavfi
