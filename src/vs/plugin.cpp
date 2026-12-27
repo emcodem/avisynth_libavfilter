@@ -9,6 +9,7 @@
 #include <VapourSynth4.h>
 
 #include "core/engine.h"
+#include "core/fields.h"
 #include "core/trace.h"
 #include "gpu/vulkan.h"
 
@@ -129,12 +130,14 @@ FramePtr to_ffmpeg(const VSFrame* src, AVPixelFormat fmt) {
   int64_t v = 0;
   if (prop_int(m, "_Primaries", v)) f->color_primaries = static_cast<AVColorPrimaries>(v);
   if (prop_int(m, "_Transfer", v)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
-  if (prop_int(m, "_FieldBased", v) && v > 0)
+  if (prop_int(m, "_Field", v)) {  // a single field (0 bottom, 1 top): progressive for FFmpeg
+    if (v == 1) f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+  } else if (prop_int(m, "_FieldBased", v) && (v == 1 || v == 2))
     f->flags |= AV_FRAME_FLAG_INTERLACED | (v == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
   return f;
 }
 
-const VSFrame* to_vs(const AVFrame* f, const VSVideoInfo& vi, VSCore* core) {
+const VSFrame* to_vs(const AVFrame* f, int n, const VSVideoInfo& vi, const lavfi::Fields& fields, VSCore* core) {
   const VSFrame* origin = nullptr;
   if (f->opaque_ref && f->opaque_ref->data == reinterpret_cast<const uint8_t*>(&kTag))
     origin = static_cast<const VSFrame*>(av_buffer_get_opaque(f->opaque_ref));
@@ -160,7 +163,10 @@ const VSFrame* to_vs(const AVFrame* f, const VSVideoInfo& vi, VSCore* core) {
   set(new_range ? "_ColorRange" : "_Range", false, 0);
   set(new_range ? "_Range" : "_ColorRange", f->color_range != AVCOL_RANGE_UNSPECIFIED, full == new_range);
   set("_ChromaLocation", f->chroma_location != AVCHROMA_LOC_UNSPECIFIED, f->chroma_location - 1);
-  set("_FieldBased", true, !(f->flags & AV_FRAME_FLAG_INTERLACED) ? 0 : f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 2 : 1);
+  // After separatefields both fields of a frame have the flag of the frame; fields that only passed through have their own.
+  const bool top = f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST;
+  set("_Field", fields.single, top != (fields.decided && fields.alternate && (n & 1)));
+  set("_FieldBased", !fields.single, !(f->flags & AV_FRAME_FLAG_INTERLACED) ? 0 : top ? 2 : 1);
   set("_SARNum", f->sample_aspect_ratio.num > 0, f->sample_aspect_ratio.num);
   set("_SARDen", f->sample_aspect_ratio.num > 0, f->sample_aspect_ratio.den);
   set("_DurationNum", true, vi.fpsDen);
@@ -249,8 +255,10 @@ class Stream {
       : nodes_(std::move(nodes)), engine_(std::move(e)), plan_(engine_->plan()) {
     vi_.width = engine_->width();
     vi_.height = engine_->height();
-    vi_.fpsNum = engine_->fps().num;
-    vi_.fpsDen = engine_->fps().den;
+    AVRational fps;  // VapourSynth takes reduced fractions only
+    av_reduce(&fps.num, &fps.den, engine_->fps().num, engine_->fps().den, INT_MAX);
+    vi_.fpsNum = fps.num;
+    vi_.fpsDen = fps.den;
     vi_.numFrames = static_cast<int>(engine_->frames());
     for (const Format& f : kFormats)
       if (f.av == engine_->format()) vsapi->queryVideoFormat(&vi_.format, f.family, f.type, f.bits, f.sub_w, f.sub_h, core);
@@ -263,6 +271,7 @@ class Stream {
 
   std::shared_ptr<lavfi::Trace> log;
   int log_number = 0;
+  lavfi::Fields fields;
 
   VSNode* node(const char* name, VSCore* core) {
     std::vector<VSFilterDependency> deps;
@@ -353,7 +362,7 @@ class Stream {
       return false;
     }
     r.times.made = Clock::now();
-    out = to_vs(f.get(), vi_, core);
+    out = to_vs(f.get(), n, vi_, fields, core);
     r.times.done = Clock::now();
     if (log) log->add(log_number, r.times, r.stats);
     return true;
@@ -446,6 +455,12 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
       throw Error("the graph gives sound: only pictures are supported under VapourSynth");
     std::vector<lavfi::Clip> inputs(nodes.size());
     for (size_t i = 0; i < nodes.size(); ++i) inputs[i].video = video_input(nodes[i], i, shape.reads_video);
+    std::vector<bool> single;  // clips of single fields
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      int64_t v = 0;
+      single.push_back(shape.reads_video && prop_int(vsapi->getFramePropertiesRO(wait_for(nodes[i].get(), 0).get()), "_Field", v));
+    }
+    const std::vector<lavfi::Fields> fields = lavfi::fields_of(graph, single);
     std::vector<AVPixelFormat> formats;
     for (const Format& f : kFormats) formats.push_back(f.av);
 
@@ -455,6 +470,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
       auto engine = std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, formats, opt, &host);
       const std::string what = "video, " + engine->settings();
       streams.push_back(std::make_unique<Stream>(std::move(engine), nodes, core));
+      if (!fields.empty()) streams.back()->fields = fields[std::min(i, fields.size() - 1)];
       if (log) streams.back()->log = log, streams.back()->log_number = log->add_filter(what);
     }
     for (auto& s : streams) {

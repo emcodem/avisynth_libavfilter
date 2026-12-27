@@ -9,6 +9,7 @@
 
 #include "core/decode.h"
 #include "core/engine.h"
+#include "core/fields.h"
 #include "core/trace.h"
 #include "gpu/vulkan.h"
 
@@ -25,7 +26,6 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -368,88 +368,7 @@ lavfi::AudioInput audio_input(const PClip& clip) {
   return in;
 }
 
-// What the pictures of an output are to AviSynth: frames or single fields, and which field comes first.
-struct Fields {
-  bool single = false;      // field-based
-  bool alternate = false;   // the parity changes from frame to frame
-  bool decided = false;     // the graph can set the field order: the next two count, not the parity of the clip
-  bool top = false;         // frame 0 is a top field / has its top field first
-  bool interlaced = false;  // frame 0 is interlaced
-};
-
-bool one_of(const char* name, std::initializer_list<const char*> names) {
-  return std::any_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, name); });
-}
-
-// The fields after a filter of the graph. FFmpeg does not mark single fields, so this goes by the names of the filters,
-// back along their first inputs.
-Fields fields_after(const AVFilterGraphSegment& s, size_t chain, size_t filter, const std::vector<PClip>& clips) {
-  const AVFilterParams& p = *s.chains[chain]->filters[filter];
-  const AVFilter* def = avfilter_get_by_name(p.filter_name);
-  Fields f;
-  if (def && !avfilter_filter_pad_count(def, 0) && !(def->flags & AVFILTER_FLAG_DYNAMIC_INPUTS)) {
-    f.decided = true;  // a source
-    return f;
-  }
-  const char* label = p.nb_inputs ? p.inputs[0]->label : nullptr;
-  bool found = false;
-  if (!label && filter > 0) {
-    f = fields_after(s, chain, filter - 1, clips);
-    found = true;
-  }
-  for (size_t c = 0; label && c < s.nb_chains; ++c)
-    for (size_t i = 0; i < s.chains[c]->nb_filters && !found; ++i)
-      for (unsigned o = 0; o < s.chains[c]->filters[i]->nb_outputs && !found; ++o)
-        if (const char* l = s.chains[c]->filters[i]->outputs[o]->label; l && !std::strcmp(l, label)) {
-          f = fields_after(s, c, i, clips);
-          found = true;
-        }
-  if (!found && !clips.empty()) {  // a clip: "0", "0:v", or no label
-    const size_t n = label ? std::strtoul(label, nullptr, 10) : 0;
-    f.single = f.alternate = clips[std::min(n, clips.size() - 1)]->GetVideoInfo().IsFieldBased();
-  }
-
-  if (one_of(p.filter_name, {"separatefields"}))
-    f.single = f.alternate = true;
-  else if (one_of(p.filter_name, {"doubleweave"}))
-    f.single = false, f.alternate = true;
-  else if (one_of(p.filter_name, {"weave", "tinterlace", "interlace", "interlace_vulkan", "yadif", "yadif_cuda", "bwdif",
-                                  "bwdif_cuda", "bwdif_vulkan", "w3fdif", "estdif", "kerndeint", "mcdeint", "nnedi"}))
-    f.single = f.alternate = false;
-  if (one_of(p.filter_name, {"separatefields", "weave", "doubleweave", "tinterlace", "interlace", "interlace_vulkan",
-                             "setfield", "setparams", "fieldorder", "fieldmatch", "telecine", "idet"}))
-    f.decided = true;
-  return f;
-}
-
-// The fields of the open outputs, in their order. Unlabelled outputs of one filter count as one.
-std::vector<Fields> fields_of(const char* graph, const std::vector<PClip>& clips) {
-  std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g(avfilter_graph_alloc(),
-                                                            [](AVFilterGraph* p) { avfilter_graph_free(&p); });
-  AVFilterGraphSegment* s = nullptr;
-  std::vector<Fields> out;
-  if (!g || avfilter_graph_segment_parse(g.get(), graph, 0, &s) < 0) return out;
-  const std::unique_ptr<AVFilterGraphSegment, void (*)(AVFilterGraphSegment*)> free(
-      s, [](AVFilterGraphSegment* p) { avfilter_graph_segment_free(&p); });
-  const auto linked = [&](const char* label) {
-    for (size_t c = 0; c < s->nb_chains; ++c)
-      for (size_t i = 0; i < s->chains[c]->nb_filters; ++i)
-        for (unsigned k = 0; k < s->chains[c]->filters[i]->nb_inputs; ++k)
-          if (const char* l = s->chains[c]->filters[i]->inputs[k]->label; l && !std::strcmp(l, label)) return true;
-    return false;
-  };
-  for (size_t c = 0; c < s->nb_chains; ++c)
-    for (size_t i = 0; i < s->chains[c]->nb_filters; ++i) {
-      const AVFilterParams& p = *s->chains[c]->filters[i];
-      for (unsigned o = 0; o < p.nb_outputs; ++o)
-        if (const char* l = p.outputs[o]->label; l && !linked(l)) out.push_back(fields_after(*s, c, i, clips));
-      const AVFilter* def = avfilter_get_by_name(p.filter_name);
-      const bool sink = def && !avfilter_filter_pad_count(def, 1) && !(def->flags & AVFILTER_FLAG_DYNAMIC_OUTPUTS);
-      if (!p.nb_outputs && i + 1 == s->chains[c]->nb_filters && !sink) out.push_back(fields_after(*s, c, i, clips));
-    }
-  return out;
-}
-
+using lavfi::Fields;
 using lavfi::Clock;
 
 // where a stream writes its requests; nowhere without a file
@@ -808,7 +727,11 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
           std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, &host)));
       if (video.back()->engine().format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
       video.back()->use_inputs(inputs);
-      if (fields.empty()) fields = fields_of(graph, clips);  // (the engine has checked the graph)
+      if (fields.empty()) {  // (the engine has checked the graph)
+        std::vector<bool> single;
+        for (const PClip& c : clips) single.push_back(c->GetVideoInfo().IsFieldBased());
+        fields = lavfi::fields_of(graph, single);
+      }
       if (!fields.empty()) video.back()->set_fields(fields[std::min(i, fields.size() - 1)], env);
       start_log(*video.back(), "video, " + video.back()->engine().settings());
     }

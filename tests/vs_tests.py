@@ -151,6 +151,36 @@ def log():
         f"{len(rows)} requests, {made} made, {fed} fed, {opens} restarts"
 
 
+def interlaced(top):
+    """25i, made of the fields of 50 moving pictures a second"""
+    a = core.lavfi.Source("testsrc2=s=320x240:r=50,format=yuv420p", frames=2 * N).std.SeparateFields(tff=top)
+    return a.std.SelectEvery(4, [0, 3]).std.DoubleWeave(tff=top).std.SelectEvery(2, 0)
+
+
+def like_vs(got, want):
+    """the same pictures and the same field properties"""
+    a, b = ([(md5(f), f.props.get("_Field"), f.props.get("_FieldBased")) for f in c.frames(close=False)] for c in (got, want))
+    return None if a == b else f"{len(a)} frames, expected {len(b)}: {a[:3]} {b[:3]}"
+
+
+def separate(top):
+    c = interlaced(top)
+    s = core.lavfi.Filter(c, "separatefields")
+    return like_vs(s, c.std.SeparateFields()) or like_vs(s.std.DoubleWeave().std.SelectEvery(2, 0), c)
+
+
+def weave(top):
+    c = interlaced(top).std.SeparateFields()
+    return equal(md5s(core.lavfi.Filter(c, "weave" if top else "weave=first_field=bottom")), md5s(interlaced(top)))
+
+
+def deint(top, graph):
+    """the field order arrives: as with the order given by hand, and not as with the other one"""
+    c = interlaced(top)
+    got, tff, bff = (md5s(core.lavfi.Filter(c, graph + p)) for p in ("=1", "=1:parity=tff", "=1:parity=bff"))
+    return "nothing to compare" if tff == bff else None if got == (tff if top else bff) else "wrong field order"
+
+
 INT = ["yuv420p", "yuv422p", "yuv444p", "yuv411p", "yuv410p", "yuv440p", "gray", "gbrp"]
 HIGH = [f"{f}{b}le" for b in (9, 10, 12, 14, 16) for f in ("yuv420p", "yuv422p", "yuv444p", "gray", "gbrp")]
 blank = lambda **a: core.std.BlankClip(width=320, height=240, length=20, **a)
@@ -203,6 +233,11 @@ TESTS = {
                                     lambda p: p.get("_Range", 1 - p.get("_ColorRange", 1)) == 1),
     "prop_field": lambda: props(core.lavfi.Filter(blank(format=vs.YUV420P8).std.SetFieldBased(1), "null"), lambda p: p["_FieldBased"] == 1),
     "prop_field_yadif": lambda: props(core.lavfi.Filter(blank(format=vs.YUV420P8).std.SetFieldBased(2), "yadif"), lambda p: p["_FieldBased"] == 0),
+    **{f"field_separate_{o}": lambda t=t: separate(t) for o, t in (("tff", True), ("bff", False))},
+    **{f"field_weave_{o}": lambda t=t: weave(t) for o, t in (("tff", True), ("bff", False))},
+    **{f"field_null_{o}": lambda t=t: like_vs(core.lavfi.Filter(c := interlaced(t).std.SeparateFields(), "null"), c)
+       for o, t in (("tff", True), ("bff", False))},
+    **{f"field_{g}_{o}": lambda t=t, g=g: deint(t, g) for g in ("yadif", "bwdif") for o, t in (("tff", True), ("bff", False))},
     "prop_duration": lambda: props(core.lavfi.Filter(blank(fpsnum=25, fpsden=1), "fps=50"), lambda p: (p["_DurationNum"], p["_DurationDen"]) == (1, 50)),
     "prop_measured": lambda: props(core.lavfi.Filter(blank(format=vs.YUV420P8), "signalstats"), lambda p: "lavfi_signalstats_YAVG" in p),
     "log": log,

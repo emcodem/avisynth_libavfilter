@@ -5,7 +5,7 @@
 `python tests\field_order.py` compares with AviSynth's own filters, `tests\field_state.py` (run in `tests\out`) prints
 the state of clip and frames. Tests: `field_*`.
 
-- `AssumeBFF().SeparateFields().Lavfi("weave")` gives wrong pictures. FFmpeg's `weave` and `doubleweave` do not look at the
+- `AssumeBFF().SeparateFields().Lavfi("weave")` (VapourSynth: the same) gives wrong pictures. FFmpeg's `weave` and `doubleweave` do not look at the
   frames, only at their option: `weave=first_field=bottom` is right. The plugin does not change the user's graph.
 - `AssumeBFF()` on a clip with `_FieldBased=0`: `yadif`, `bwdif` take it as TFF, they need `_FieldBased=1`. FFMS2 and
   BestSource mark every clip that is not TFF as BFF, progressive ones too, so the plugin cannot tell what the user meant.
@@ -52,7 +52,6 @@ Video on the CPU works since 2026-12-27. To do:
 
 - Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
 - Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
-- Separated fields: the property `_Field` is not used, only `_FieldBased`.
 - Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
 
 ## Scope sample (`samples/LavfiScope.avsi`)

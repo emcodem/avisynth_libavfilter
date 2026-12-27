@@ -134,6 +134,8 @@ Tested with R81 and R82. Arguments, seeking and length are as described above; `
 - Formats: Gray, YUV (4:2:0, 4:2:2, 4:4:4, with 8 bit also 4:1:1, 4:1:0, 4:4:0) and RGB with 8 to 16 bit, Gray and RGB in 32 bit
   float. Not float YUV, nor half float. Alpha is dropped.
 - Clips have to keep one format and size.
+- Fields: `_FieldBased` and `_Field` go in and out, as with `std.SeparateFields`. `weave` needs `first_field=bottom` for
+  bottom field first here too.
 - Every filter runs at the same time as those before and after it, so four filters in four `Filter` calls are faster than in
   one graph.
 
