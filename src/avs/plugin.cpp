@@ -25,6 +25,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -121,12 +122,19 @@ void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const Video
   int64_t v = 0;
   if (prop_int(m, "_Primaries", v, env)) f->color_primaries = static_cast<AVColorPrimaries>(v);
   if (prop_int(m, "_Transfer", v, env)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
-  int field = 0;  // as _FieldBased: 1 bottom field first, 2 top field first
-  if (prop_int(m, "_FieldBased", v, env))
-    field = static_cast<int>(v);
-  else if (vi.IsParityKnown())
-    field = clip->GetParity(n) ? 2 : 1;
-  if (field) f->flags |= AV_FRAME_FLAG_INTERLACED | (field == 2 ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+
+  // _FieldBased: 0 progressive, 1 bottom field first, 2 top field first. Without it, a clip with a parity is interlaced.
+  // With 0 the parity still says which field comes first (separatefields wants to know); bottom field first is no
+  // different from no parity then. A single field is progressive for FFmpeg; the flag says whether it is a top field.
+  bool top = clip->GetParity(n), interlaced = false;
+  if (!vi.IsFieldBased()) {
+    if (!prop_int(m, "_FieldBased", v, env))
+      interlaced = top || vi.IsBFF();
+    else if (v == 1 || v == 2)
+      interlaced = true, top = v == 2;
+  }
+  if (interlaced) f->flags |= AV_FRAME_FLAG_INTERLACED;
+  if (top) f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
 }
 
 FramePtr wrap(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
@@ -225,8 +233,9 @@ PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const lavfi::TokenHead
   set("_Transfer", f->color_trc != AVCOL_TRC_UNSPECIFIED && f->color_trc, f->color_trc);
   set("_ColorRange", f->color_range != AVCOL_RANGE_UNSPECIFIED, f->color_range == AVCOL_RANGE_JPEG ? 0 : 1);
   set("_ChromaLocation", f->chroma_location != AVCHROMA_LOC_UNSPECIFIED, f->chroma_location - 1);
-  set("_FieldBased", true,
-      !(f->flags & AV_FRAME_FLAG_INTERLACED) ? 0 : f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 2 : 1);
+  if (!vi.IsFieldBased())  // (fields keep that of their frame, as after AviSynth's SeparateFields)
+    set("_FieldBased", true,
+        !(f->flags & AV_FRAME_FLAG_INTERLACED) ? 0 : f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ? 2 : 1);
   set("_SARNum", f->sample_aspect_ratio.num > 0, f->sample_aspect_ratio.num);
   set("_SARDen", f->sample_aspect_ratio.num > 0, f->sample_aspect_ratio.den);
   set("_DurationNum", true, vi.fps_denominator);
@@ -359,6 +368,88 @@ lavfi::AudioInput audio_input(const PClip& clip) {
   return in;
 }
 
+// What the pictures of an output are to AviSynth: frames or single fields, and which field comes first.
+struct Fields {
+  bool single = false;      // field-based
+  bool alternate = false;   // the parity changes from frame to frame
+  bool decided = false;     // the graph can set the field order: the next two count, not the parity of the clip
+  bool top = false;         // frame 0 is a top field / has its top field first
+  bool interlaced = false;  // frame 0 is interlaced
+};
+
+bool one_of(const char* name, std::initializer_list<const char*> names) {
+  return std::any_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, name); });
+}
+
+// The fields after a filter of the graph. FFmpeg does not mark single fields, so this goes by the names of the filters,
+// back along their first inputs.
+Fields fields_after(const AVFilterGraphSegment& s, size_t chain, size_t filter, const std::vector<PClip>& clips) {
+  const AVFilterParams& p = *s.chains[chain]->filters[filter];
+  const AVFilter* def = avfilter_get_by_name(p.filter_name);
+  Fields f;
+  if (def && !avfilter_filter_pad_count(def, 0) && !(def->flags & AVFILTER_FLAG_DYNAMIC_INPUTS)) {
+    f.decided = true;  // a source
+    return f;
+  }
+  const char* label = p.nb_inputs ? p.inputs[0]->label : nullptr;
+  bool found = false;
+  if (!label && filter > 0) {
+    f = fields_after(s, chain, filter - 1, clips);
+    found = true;
+  }
+  for (size_t c = 0; label && c < s.nb_chains; ++c)
+    for (size_t i = 0; i < s.chains[c]->nb_filters && !found; ++i)
+      for (unsigned o = 0; o < s.chains[c]->filters[i]->nb_outputs && !found; ++o)
+        if (const char* l = s.chains[c]->filters[i]->outputs[o]->label; l && !std::strcmp(l, label)) {
+          f = fields_after(s, c, i, clips);
+          found = true;
+        }
+  if (!found && !clips.empty()) {  // a clip: "0", "0:v", or no label
+    const size_t n = label ? std::strtoul(label, nullptr, 10) : 0;
+    f.single = f.alternate = clips[std::min(n, clips.size() - 1)]->GetVideoInfo().IsFieldBased();
+  }
+
+  if (one_of(p.filter_name, {"separatefields"}))
+    f.single = f.alternate = true;
+  else if (one_of(p.filter_name, {"doubleweave"}))
+    f.single = false, f.alternate = true;
+  else if (one_of(p.filter_name, {"weave", "tinterlace", "interlace", "interlace_vulkan", "yadif", "yadif_cuda", "bwdif",
+                                  "bwdif_cuda", "bwdif_vulkan", "w3fdif", "estdif", "kerndeint", "mcdeint", "nnedi"}))
+    f.single = f.alternate = false;
+  if (one_of(p.filter_name, {"separatefields", "weave", "doubleweave", "tinterlace", "interlace", "interlace_vulkan",
+                             "setfield", "setparams", "fieldorder", "fieldmatch", "telecine", "idet"}))
+    f.decided = true;
+  return f;
+}
+
+// The fields of the open outputs, in their order. Unlabelled outputs of one filter count as one.
+std::vector<Fields> fields_of(const char* graph, const std::vector<PClip>& clips) {
+  std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g(avfilter_graph_alloc(),
+                                                            [](AVFilterGraph* p) { avfilter_graph_free(&p); });
+  AVFilterGraphSegment* s = nullptr;
+  std::vector<Fields> out;
+  if (!g || avfilter_graph_segment_parse(g.get(), graph, 0, &s) < 0) return out;
+  const std::unique_ptr<AVFilterGraphSegment, void (*)(AVFilterGraphSegment*)> free(
+      s, [](AVFilterGraphSegment* p) { avfilter_graph_segment_free(&p); });
+  const auto linked = [&](const char* label) {
+    for (size_t c = 0; c < s->nb_chains; ++c)
+      for (size_t i = 0; i < s->chains[c]->nb_filters; ++i)
+        for (unsigned k = 0; k < s->chains[c]->filters[i]->nb_inputs; ++k)
+          if (const char* l = s->chains[c]->filters[i]->inputs[k]->label; l && !std::strcmp(l, label)) return true;
+    return false;
+  };
+  for (size_t c = 0; c < s->nb_chains; ++c)
+    for (size_t i = 0; i < s->chains[c]->nb_filters; ++i) {
+      const AVFilterParams& p = *s->chains[c]->filters[i];
+      for (unsigned o = 0; o < p.nb_outputs; ++o)
+        if (const char* l = p.outputs[o]->label; l && !linked(l)) out.push_back(fields_after(*s, c, i, clips));
+      const AVFilter* def = avfilter_get_by_name(p.filter_name);
+      const bool sink = def && !avfilter_filter_pad_count(def, 1) && !(def->flags & AVFILTER_FLAG_DYNAMIC_OUTPUTS);
+      if (!p.nb_outputs && i + 1 == s->chains[c]->nb_filters && !sink) out.push_back(fields_after(*s, c, i, clips));
+    }
+  return out;
+}
+
 using lavfi::Clock;
 
 // where a stream writes its requests; nowhere without a file
@@ -404,6 +495,21 @@ class VideoStream {
   VideoStream& operator=(const VideoStream&) = delete;
 
   Log log;
+  Fields fields;
+
+  // Before the first request. A graph that sets the field order is asked for frame 0, which stays in the cache.
+  void set_fields(const Fields& f, IScriptEnvironment* env) {
+    fields = f;
+    if (!f.decided) return;
+    try {
+      Host host{env};
+      const int flags = engine_->get(0, &host)->flags;
+      fields.top = flags & AV_FRAME_FLAG_TOP_FIELD_FIRST;
+      fields.interlaced = flags & AV_FRAME_FLAG_INTERLACED;
+    } catch (...) {  // the error comes again with the first request
+      fields.decided = false;
+    }
+  }
 
   const lavfi::VideoEngine& engine() const { return *engine_; }
   AVPixelFormat format() const { return exchange_ ? engine_->sw_format() : engine_->format(); }
@@ -576,6 +682,12 @@ class Lavfi : public IClip {
         }
       vi_.SetFPS(e.fps().num, e.fps().den);
       vi_.num_frames = static_cast<int>(e.frames());
+      const Fields& f = video_->fields;
+      vi_.SetFieldBased(f.single);
+      if (f.decided) {
+        vi_.Clear(f.top ? VideoInfo::IT_BFF : VideoInfo::IT_TFF);
+        if (f.top || f.interlaced || f.single) vi_.Set(f.top ? VideoInfo::IT_TFF : VideoInfo::IT_BFF);
+      }
     }
     if (audio_) {
       const lavfi::AudioEngine& e = *audio_->engine;
@@ -609,7 +721,13 @@ class Lavfi : public IClip {
       env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
     }
   }
-  bool __stdcall GetParity(int n) override { return source_ && source_->GetParity(!video_ || same_frames_ ? n : 0); }
+  bool __stdcall GetParity(int n) override {
+    if (!video_) return source_ && source_->GetParity(n);
+    const Fields& f = video_->fields;
+    if (!f.decided && same_frames_) return source_->GetParity(n);
+    const bool first = f.decided ? f.top : source_ && source_->GetParity(0);
+    return first != (f.alternate && (n & 1));
+  }
   int __stdcall SetCacheHints(int hint, int) override { return hint == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
   const VideoInfo& __stdcall GetVideoInfo() override { return vi_; }
 
@@ -683,12 +801,15 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
   Host host{env};
   std::vector<std::shared_ptr<VideoStream>> video;
   std::vector<std::shared_ptr<AudioStream>> audio;
+  std::vector<Fields> fields;
   for (size_t i = 0; i < types.size(); ++i)
     if (types[i] == AVMEDIA_TYPE_VIDEO) {
       video.push_back(std::make_shared<VideoStream>(
           std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, &host)));
       if (video.back()->engine().format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
       video.back()->use_inputs(inputs);
+      if (fields.empty()) fields = fields_of(graph, clips);  // (the engine has checked the graph)
+      if (!fields.empty()) video.back()->set_fields(fields[std::min(i, fields.size() - 1)], env);
       start_log(*video.back(), "video, " + video.back()->engine().settings());
     }
   if (opt.frames > 0 && !opt.duration.den) {  // for the sound: as long as the picture

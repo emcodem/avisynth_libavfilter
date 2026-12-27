@@ -1,4 +1,4 @@
-# order of the fields, compared with AviSynth's own filters (see TODO.md)
+# order of the fields, compared with AviSynth's own filters (see TODO.md; weave without its option is wrong for BFF)
 import run_tests as t
 B='LavfiSource("testsrc2=s=320x240:r=25,format=yuv420p", frames=20)'
 def g(s): 

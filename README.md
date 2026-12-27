@@ -57,6 +57,16 @@ format the graph ends with, converted to the nearest AviSynth+ format if there i
 counts for the whole clip). The other properties of the source frame are kept. What filters measure comes out as
 string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 
+**Interlaced video.** `_FieldBased` 1 (bottom field first) or 2 (top field first) counts first. A clip without the
+property is interlaced if it has a parity (`AssumeTFF()`, `AssumeBFF()`). With `_FieldBased=0`, which most sources set
+for frames not marked as interlaced, the frames stay progressive: `separatefields` follows the parity, but `yadif` and
+`bwdif` assume top field first and `fieldorder` does nothing. For such clips set the property:
+`propSet("_FieldBased", 1)`.
+
+After `separatefields` the clip is field-based, after `weave` or a deinterlacer frame-based; `GetParity` follows filters like
+`setfield`. FFmpeg's `weave` puts the first field on top whatever the clip says: for bottom field first write
+`weave=first_field=bottom`.
+
 **Audio** goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
 speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
 unless `aresample=48000` follows it.
