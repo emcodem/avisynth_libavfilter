@@ -83,9 +83,10 @@ def same(graph, fmt="yuv420p", names=("testsrc2",), out=None, tail=0, **args):
     return equal(md5s(core.lavfi.Filter(clips, graph, **args)), ref(graph, fmt, names, out=out), tail)
 
 
-def jumps(graph, n=400, **args):
+def jumps(graph, n=400, make=None, **args):
     """scattered requests give the frames a run from start to end gives"""
-    want = md5s(core.lavfi.Filter(src(n=n), graph, **args))
+    make = make or (lambda: core.lavfi.Filter(src(n=n), graph, **args))
+    want = md5s(make())
     rnd = random.Random(1)
     for name, order, many in (
             ("one at a time", [rnd.randrange(len(want)) for _ in range(40)], 1),
@@ -93,7 +94,7 @@ def jumps(graph, n=400, **args):
             ("scattered", [rnd.randrange(len(want)) for _ in range(80)], 24),
             ("backwards", range(len(want) - 1, len(want) - 80, -1), 24),
             ("the end", range(len(want) - 3, len(want)), 3)):
-        got = asked(core.lavfi.Filter(src(n=n), graph, **args), order, many)
+        got = asked(make(), order, many)
         bad = [i for i in got if got[i] != want[i]]
         if bad:
             return f"{name}: {len(bad)} of {len(got)} frames differ, e.g. {bad[:5]}"
@@ -181,6 +182,156 @@ def deint(top, graph):
     return "nothing to compare" if tff == bff else None if got == (tff if top else bff) else "wrong field order"
 
 
+# ---- FilterVk, SourceVk
+
+def on_gpu():
+    """this VapourSynth has GPU frames the plugin can use"""
+    return core.core_version.release_major >= 82 and any(d["usable"] for d in core.vulkan_devices)
+
+
+def up(clip):
+    return clip.std.GPUUpload()
+
+
+def down(clip):
+    if not clip.gpu_resident:
+        raise RuntimeError("the output is not on the GPU")
+    return clip.std.GPUDownload()
+
+
+def vk(graph, like, fmt="yuv420p", names=("testsrc2",), out=None, upload=(0, 1), **args):
+    """graph on GPU frames gives the pictures of the CPU graph `like` in ffmpeg.exe; upload: the clips that are on the GPU"""
+    clips = [up(src(fmt, p)) if i in upload else src(fmt, p) for i, p in enumerate(names)]
+    return equal(md5s(down(core.lavfi.FilterVk(clips, graph, **args))), ref(like, fmt, names, out=out))
+
+
+def vk_chain():
+    a, b = up(src()), src()
+    for g in ("hflip", "vflip", "hflip", "transpose=1"):
+        a, b = core.lavfi.FilterVk(a, g.replace("=", "_vulkan=") if "=" in g else g + "_vulkan"), core.lavfi.Filter(b, g)
+    return equal(md5s(down(a)), md5s(b))
+
+
+def vk_between():
+    """GPU filters of VapourSynth before and after"""
+    blur = lambda c: c.std.BoxBlur(hradius=3, vradius=2)
+    want = up(core.lavfi.Filter(blur(up(src())).std.GPUDownload(), "hflip"))
+    return equal(md5s(down(blur(core.lavfi.FilterVk(blur(up(src())), "hflip_vulkan")))), md5s(down(blur(want))))
+
+
+def vk_outputs():
+    a = core.lavfi.FilterVk(up(src()), "split[a][b];[a]hflip_vulkan[c];[b]vflip_vulkan,hwdownload,format=yuv420p[d]")
+    if [c.gpu_resident for c in a] != [True, False]:
+        return f"expected a GPU clip and a CPU clip: {a}"
+    return equal(md5s(down(a[0])), ref("hflip")) or equal(md5s(a[1]), ref("vflip"))
+
+
+def vk_props(gpu):
+    s = interlaced(False).std.SetFrameProps(mine=7, _Matrix=9, _Transfer=16, _Primaries=9)
+    s = s.std.ModifyFrame(s, lambda n, f: (g := f.copy(), g.props.__setitem__("number", n))[0])
+    for c in core.lavfi.FilterVk(up(s) if gpu else s, "split[a][b];[a]null[c];[b]hflip_vulkan[d]"):
+        bad = props(c, lambda p: (p["mine"], p["number"], p["_Matrix"], p["_Transfer"], p["_Primaries"], p["_FieldBased"]) == (7, 5, 9, 16, 9, 1), 5)
+        if bad:
+            return bad
+
+
+def vk_jumps(graph, threads):
+    before, core.num_threads = core.num_threads, threads
+    try:
+        return jumps(graph, make=lambda: down(core.lavfi.FilterVk(up(src(n=400)), graph)))
+    finally:
+        core.num_threads = before
+
+
+def vk_bad_input():
+    def f(n, f):
+        if n == 30 and not fixed:
+            raise ValueError("broken frame")
+        return f
+    fixed = []
+    s = src()
+    c = down(core.lavfi.FilterVk(up(s.std.ModifyFrame(s, f)), "hflip_vulkan"))
+    e = error(lambda: c.get_frame(30), "broken frame")
+    fixed.append(1)
+    return e or equal([md5(c.get_frame(30))], ref("hflip")[30:31])
+
+
+def vk_big():
+    """more than a small budget holds (vk_small_budget)"""
+    s = core.lavfi.Source("testsrc2=s=1920x1080:r=25,format=yuv444p16le", frames=100)
+    a = up(s)
+    for _ in range(3):
+        a = core.lavfi.FilterVk(a, "hflip_vulkan")
+    return equal(md5s(down(a)), md5s(core.lavfi.Filter(s, "hflip")))
+
+
+def vk_small_budget():
+    p = subprocess.run([sys.executable, __file__, "--plugin", a.plugin, "vk_big", "vk_chain", "vk_jumps_hflip_vulkan_24"],
+                       env={**os.environ, "VS_VULKAN_MAX_VRAM_MB": "128"}, capture_output=True, text=True, timeout=600)
+    return None if p.returncode == 0 and "3 of 3" in p.stdout else p.stdout + p.stderr
+
+
+def memory():
+    """private bytes of this process, bytes VapourSynth counts on the GPU"""
+    import ctypes
+    from ctypes import wintypes
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [(f"v{i}", ctypes.c_size_t) for i in range(9)]
+    c = Counters(cb=ctypes.sizeof(Counters))
+    k = ctypes.WinDLL("kernel32")
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    if not k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
+        raise ctypes.WinError()
+    return c.v8, core.vulkan_device_info["allocated"]
+
+
+def vk_freed():
+    """filters made and freed again do not add up"""
+    seen = []
+    for i in range(60):
+        c = core.lavfi.FilterVk(up(core.lavfi.Source("testsrc2=s=1280x720:r=25", frames=20)), "hflip_vulkan")
+        md5s(down(core.lavfi.FilterVk(c, "vflip_vulkan"))[:6])
+        del c
+        gc.collect()
+        if i in (29, 59):
+            seen.append(memory())
+    grown = [(b - a) >> 20 for a, b in zip(*seen)]
+    return None if max(grown) < 60 else f"after 30 more: {grown[0]} MB of private memory, {grown[1]} MB on the GPU more"
+
+
+VK_FORMATS = ["yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "yuv420p12le", "yuv444p12le",
+              "yuv420p16le", "yuv422p16le", "yuv444p16le", "gray", "gray10le", "gray16le", "gbrp", "gbrp10le", "gbrp16le",
+              "grayf32le", "gbrpf32le"]
+VK_JUMPS = {"hflip_vulkan": "hflip_vulkan", "bwdif_vulkan": "bwdif_vulkan=1",
+            "hqdn3d": "hwdownload,format=yuv420p,hqdn3d,hwupload,hflip_vulkan"}
+VK_TESTS = {  # GPU frames
+    **{f"vk_{f}": lambda f=f: vk("hflip_vulkan", "hflip", f) for f in VK_FORMATS},
+    "vk_cpu_clip": lambda: vk("hflip_vulkan", "hflip", upload=()),
+    "vk_two_clips": lambda: vk("overlay_vulkan=x=16:y=32", "overlay=16:32", names=("testsrc2", "testsrc")),
+    "vk_mixed_clips": lambda: vk("overlay_vulkan=x=16:y=32", "overlay=16:32", names=("testsrc2", "testsrc"), upload=(1,)),
+    "vk_convert": lambda: None if (c := core.lavfi.FilterVk(up(src()), "libplacebo=format=yuv444p10")).gpu_resident
+                          and c.format.id == vs.YUV444P10 and len(md5s(down(c))) == N else str(c),
+    "vk_size": lambda: vk("transpose_vulkan=1", "transpose=1"),
+    "vk_odd_width": lambda: vk("hwdownload,format=yuv444p,crop=201:101:0:0,hwupload,hflip_vulkan", "crop=201:101:0:0,hflip", "yuv444p"),
+    "vk_chain": vk_chain,
+    "vk_between_vs": vk_between,
+    "vk_plain_filter": lambda: equal(md5s(core.lavfi.Filter(core.lavfi.FilterVk(up(src()), "hflip_vulkan"), "hqdn3d")), ref("hflip,hqdn3d")),
+    "vk_two_outputs": vk_outputs,
+    "vk_source": lambda: equal(md5s(down(core.lavfi.SourceVk(pattern("yuv420p") + ",hwupload,hflip_vulkan", frames=N))), ref("hflip")),
+    "vk_count": lambda: vk("select='not(mod(n,3))',hflip_vulkan", "select='not(mod(n,3))',hflip", count=True),
+    "vk_no_cache": lambda: vk("hflip_vulkan", "hflip", cache=1),
+    "vk_props_gpu": lambda: vk_props(True),
+    "vk_props_cpu": lambda: vk_props(False),
+    **{f"vk_jumps_{k}_{t}": lambda g=g, t=t: vk_jumps(g, t) for k, g in VK_JUMPS.items() for t in (24, 3)},
+    "vk_bad_input": vk_bad_input,
+    "vk_error_nv12": lambda: error(lambda: core.lavfi.FilterVk(up(src()), "libplacebo=format=nv12,hflip_vulkan"), "nv12, which VapourSynth does not have"),
+    "vk_error_format": lambda: error(lambda: core.lavfi.FilterVk(up(blank(format=vs.YUV411P8)), "hflip_vulkan"), "Convert it first"),
+    "vk_big": vk_big,
+    "vk_small_budget": vk_small_budget,
+    "vk_freed": vk_freed,
+}
+
 INT = ["yuv420p", "yuv422p", "yuv444p", "yuv411p", "yuv410p", "yuv440p", "gray", "gbrp"]
 HIGH = [f"{f}{b}le" for b in (9, 10, 12, 14, 16) for f in ("yuv420p", "yuv422p", "yuv444p", "gray", "gbrp")]
 blank = lambda **a: core.std.BlankClip(width=320, height=240, length=20, **a)
@@ -241,6 +392,11 @@ TESTS = {
     "prop_duration": lambda: props(core.lavfi.Filter(blank(fpsnum=25, fpsden=1), "fps=50"), lambda p: (p["_DurationNum"], p["_DurationDen"]) == (1, 50)),
     "prop_measured": lambda: props(core.lavfi.Filter(blank(format=vs.YUV420P8), "signalstats"), lambda p: "lavfi_signalstats_YAVG" in p),
     "log": log,
+    # FilterVk without GPU frames of VapourSynth: works in every version (with a Vulkan driver)
+    "vkcpu_download": lambda: equal(md5s(core.lavfi.FilterVk(src(), "hflip_vulkan,hwdownload,format=yuv420p")), ref("hflip")),
+    "vkcpu_source": lambda: equal(md5s(core.lavfi.SourceVk(pattern("yuv420p") + ",hwupload,hflip_vulkan,hwdownload,format=yuv420p", frames=N)), ref("hflip")),
+    "vkcpu_error_filter": lambda: error(lambda: core.lavfi.FilterVk(src(), "hflip"), "a filter in the graph that does not work on Vulkan frames"),
+    "vkcpu_error_plain": lambda: error(lambda: core.lavfi.Filter(src(), "hflip_vulkan"), "use FilterVk"),
     "version": lambda: None if "avslavfi" in (v := core.lavfi.Version()) else v,
 }
 
@@ -253,6 +409,11 @@ if __name__ == "__main__":
     core.std.LoadPlugin(a.plugin)
     if a.threads:
         core.num_threads = a.threads
+    if on_gpu():
+        TESTS.update(VK_TESTS)
+    else:
+        TESTS["vkcpu_error_gpu_output"] = lambda: error(lambda: core.lavfi.FilterVk(src(), "hflip_vulkan"), "R82")
+        print(f"SKIPPED {len(VK_TESTS)} tests of GPU frames: they need VapourSynth R82 or newer and a Vulkan 1.4 device")
     bad = ran = 0
     for name, test in TESTS.items():
         if a.names and not any(x in name for x in a.names):

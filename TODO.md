@@ -41,17 +41,24 @@ Windows only so far. To do:
   cannot be guaranteed: pkg-config can ask for a minimum when building, the soname fixes the major version only, and
   filters, Vulkan and GPL parts depend on how the distribution built it. Then: check `avfilter_version()` when loading,
   with a clear error, and find out the lowest version that passes the tests.
-- GPU memory: file descriptors (OPAQUE_FD) instead of Windows handles in `src/gpu/vulkan.cpp`. Check who closes them and
-  whether mvtools takes them.
-- Finding the mvtools library (`src/gpu/mvtools_gpu.cpp`): `dlopen` / `dladdr`.
+- GPU memory: file descriptors (OPAQUE_FD) instead of Windows handles in `src/gpu/vulkan.cpp` and `src/gpu/mvtools.cpp`.
+  An import takes the descriptor over. Check whether mvtools' device has `VK_KHR_external_memory_fd`.
+- Finding the mvtools library (`src/gpu/mvtools.cpp`): `mvgpu_helper.hpp` does it with `dlopen` / `dladdr`; `read_mark` still asks
+  Windows whether the library is loaded.
 - CMake build without `build.cmd`, `tools/private_dlls.cpp` and the MSVC options; test hosts and paths in `tests`.
 
 ## VapourSynth
 
-Video on the CPU works since 2026-12-27. To do:
+Video works since 2026-12-27, on the CPU and with the GPU frames of R82 (`FilterVk`, `SourceVk`). Token frames of mvtools are
+not needed here: its bridge converts GPU frames of R82 itself. To do:
 
-- Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
-  Waits for the stable external API that mvtools is getting; `src/gpu/mvtools_gpu.*` (exactly API 44) should move to it too.
+- GPU resets (`nvlddmkm` event 153, "device lost") when 8 threads make and drop Vulkan filters at the same time, with `Filter`
+  and `hwupload` as well as with `FilterVk`. Not seen when one thread at a time made the filters (3 runs). Cause unknown.
+  A guess, not tested: `mvgpu_frames.h` says that some NVIDIA drivers lose the device when new shader code arrives while a
+  queue runs, and mvtools stops its GPU work for that. FFmpeg does not. AviSynth would be affected too, and `FrameEval`.
+  Reproduce it only on a test machine: the reset hits every program that uses the GPU.
+- The memory of FFmpeg's own Vulkan frames is not declared to VapourSynth, only the imported memory is.
+- A new VapourSynth API version needs a new build with its `VSVulkan4.h`: the plugin uses GPU frames with API 4.3 only.
 - Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
 - Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
 
