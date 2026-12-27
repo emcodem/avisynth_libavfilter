@@ -3,6 +3,9 @@
 Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
 that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin.
 
+**Install:** unpack the zip of a [release](https://github.com/emcodem/avisynth_libavfilter/releases) into a folder and load `avslavfi.dll`
+from there. The `avs_*.dll` files (FFmpeg) have to stay next to it. Windows, 64 bit.
+
 ```
 LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
 
@@ -38,21 +41,10 @@ graph ends earlier, its last frame is repeated, or silence follows; a longer end
 ...) and for sources it has to be given: `frames=N`, `duration=seconds`, or `count=true`, which runs the graph once to its end when the
 script is opened.
 
-**Seeking.** Frames that are asked for in order go through one graph, as in FFmpeg. A graph only runs forwards; the last `cache`
-(16) output frames and the last 10 s of sound are kept. A jump back behind them, or ahead by more than that, makes a new graph
-that starts at the wanted frame, as FFmpeg's player does when you seek.
-
-- The filters then know nothing of the frames before: right after a jump `yadif`, `tmix`, `hqdn3d`, `loudnorm`, ... give a
-  slightly different result than in a run from the start. `Lavfi(...).Trim(10000, 0)` is such a jump, `Trim` before `Lavfi` is not.
-- `preroll=N` feeds the N frames before the wanted one first and throws their result away. Useful: 0 for `scale` or `volume`,
-  2 for `yadif` and `bwdif`, 5 for `tmix=5`, more for a long memory (`hqdn3d`, `highpass`, `loudnorm`). It costs N frames per
-  jump, and nothing in a run from the start. Sound counts in frames of the clip too, without a picture 25 per second.
-- `preroll=-1` runs from frame 0 after every jump: exactly the result of a run from the start, but slow. For what counts frames
-  (`fade`, expressions with `n`, `drawtext` with `%{n}`), and for scripts that jump while encoding (`Reverse()`).
-- Filters that change the timing (`trim`, `setpts`, `select`, `concat`, `atempo`, ...; `src/core/timing.cpp`) always run from
-  frame 0. Better use AviSynth's own `Trim`, `AssumeFPS`, `SelectEvery`, `TimeStretch`.
-
-Encoding from start to end never restarts.
+**Jumps.** Playing or encoding from start to end is always exact. After a jump the filters start anew at the wanted frame, as in FFmpeg's
+player, and do not know the frames before. `preroll=N` lets them see N frames first, `preroll=-1` everything from frame 0 (exact, but slow). The
+last `cache` (16) frames and 10 s of sound are kept. **[Jumps, cache and preroll](docs/SEEKING.md)** explains it with a picture and a
+table of useful values.
 
 **Formats.** All AviSynth+ formats except float YUV, and a few 12 / 14 bit formats with alpha. The output keeps the
 format the graph ends with, converted to the nearest AviSynth+ format if there is none.
@@ -180,4 +172,7 @@ another FFmpeg>` checks this.
 `python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs an ffmpeg.exe with AviSynth
 support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface. `python tests\scrub.py` measures the time per jump.
 
-The FFmpeg build is GPL v3: binaries distributed together with it have to follow that license.
+## Licence
+
+GPL v3 or later, see [LICENSE](LICENSE). The FFmpeg DLLs in a release are a GPL v3 build by [BtbN](https://github.com/BtbN/FFmpeg-Builds);
+`FFMPEG.txt` in the release says which one and where its source is. The headers in `third_party` keep the licences of their projects.

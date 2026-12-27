@@ -4,7 +4,8 @@ import vapoursynth as vs
 
 core = vs.core
 if not hasattr(core, "lavfi"):
-    core.std.LoadPlugin(str(pathlib.Path(__file__).resolve().parent.parent / "build/bin/avslavfi.dll"))
+    root = pathlib.Path(__file__).resolve().parent.parent  # of a release, or of the source after a build
+    core.std.LoadPlugin(str(next(f for f in (root / "avslavfi.dll", root / "build/bin/avslavfi.dll") if f.exists())))
 
 clip = core.lavfi.Source("testsrc2=s=1920x1080:r=25,format=yuv420p10", frames=500)
 gpu = clip.std.GPUUpload()
