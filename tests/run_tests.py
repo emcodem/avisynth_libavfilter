@@ -187,14 +187,16 @@ CASES = {
     "select_count": lambda n: same(n, "select='not(mod(n\\,3))'", args=", count=true"),
     "trim_frames": lambda n: same(n, "trim=start_frame=5:end_frame=25", args=", frames=20"),
     # random access
-    "reverse": lambda n: same(n, "hqdn3d", post=".Reverse()", pick=rev),
+    "reverse": lambda n: same(n, "hqdn3d", args=", preroll=-1", post=".Reverse()", pick=rev),
     # (with the usual cache: frames that a graph makes only to warm up must not be used)
-    **{f"reverse_{g.split('=')[0]}": (lambda n, g=g: same(n, g, post=".Reverse()", pick=lambda w: rev(w + w[-1:] * (N - len(w)))))
-       for g in ("yadif", "bwdif=0", "tmix=frames=3", "atadenoise", "w3fdif=mode=frame", "tblend=average,yadif")},
-    "reverse_small_cache": lambda n: same(n, "hqdn3d", args=", cache=1", post=".Reverse()", pick=rev),
-    "trim_after": lambda n: same(n, "hqdn3d", post=".Trim(41, 0)", pick=lambda w: w[41:]),
-    "shuffle": lambda n: same(n, "hqdn3d", args=", cache=2", post=shuffle, pick=shuffled),
-    "shuffle_yadif": lambda n: same(n, "yadif", args=", cache=2", post=shuffle, pick=shuffled),
+    **{f"reverse_{g.split('=')[0]}": (lambda n, g=g: same(n, g, args=", preroll=5", post=".Reverse()", pick=lambda w: rev(w + w[-1:] * (N - len(w)))))
+       for g in ("yadif", "bwdif=0", "tmix=frames=3", "atadenoise=s=5", "w3fdif=mode=frame", "tblend=average,yadif")},
+    "reverse_small_cache": lambda n: same(n, "hqdn3d", args=", cache=1, preroll=-1", post=".Reverse()", pick=rev),
+    "trim_after": lambda n: same(n, "hqdn3d", args=", preroll=-1", post=".Trim(41, 0)", pick=lambda w: w[41:]),
+    # without preroll a jump is a graph that starts at the wanted frame: what a cut before the filter gives
+    "trim_cold": lambda n: None if (g := avs(n, src("yuv420p") + '.Lavfi("hqdn3d").Trim(41, 0)'))[1] == avs(n + "w", src("yuv420p") + '.Trim(41, 0).Lavfi("hqdn3d")')[1] != [] else g[2] or "wrong pictures",
+    "shuffle": lambda n: same(n, "hqdn3d", args=", cache=2, preroll=-1", post=shuffle, pick=shuffled),
+    "shuffle_yadif": lambda n: same(n, "yadif", args=", cache=2, preroll=2", post=shuffle, pick=shuffled),
     "preroll_reverse": lambda n: same(n, "gblur", args=", cache=1, preroll=2", post=".Reverse()", pick=rev),
     "preroll_temporal": lambda n: same(n, "yadif", args=", cache=2, preroll=4", post=shuffle, pick=shuffled),
     "prefetch": lambda n: same(n, "hqdn3d", post=".TemporalSoften(2, 0, 0).Prefetch(4)"),
@@ -205,8 +207,10 @@ CASES = {
     "pf_select": lambda n: threaded(n, src("yuv420p") + """.Lavfi("select='not(mod(n,3))'", frames=20)""", restarts=0),
     "pf_past_end": lambda n: threaded(n, src("yuv420p") + '.Lavfi("trim=end_frame=20", frames=50)', restarts=0),
     "pf_sparse": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d").SelectEvery(3, 1)'),
-    "pf_shuffle": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d", cache=2)' + shuffle),
-    "pf_reverse": lambda n: threaded(n, src("yuv420p") + '.Lavfi("yadif", cache=2).Reverse()'),
+    # skipped frames, two filters with a memory: no request in disorder may look like a jump
+    **{f"pf_sparse_{k}": lambda n, k=k: threaded(n, src("yuv420p", n=300) + f'.Lavfi("hqdn3d").Lavfi("hqdn3d").SelectEvery({k}, 1)', restarts=0) for k in (4, 12)},
+    "pf_shuffle": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d", cache=2, preroll=-1)' + shuffle),
+    "pf_reverse": lambda n: threaded(n, src("yuv420p") + '.Lavfi("yadif", cache=2, preroll=2).Reverse()'),
     "pf_neighbours": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d").TemporalSoften(3, 10, 10).Lavfi("hqdn3d")'),
     "pf_inner": lambda n: threaded(n, src("yuv420p") + '.Lavfi("hqdn3d"){pf}.Lavfi("hqdn3d"){pf}.Lavfi("gblur")'),
     "pf_branches": lambda n: threaded(n, f'a={src("yuv420p")}.Lavfi("hqdn3d")\nLavfi(a, a.Lavfi("hflip"), a.Lavfi("gblur").Lavfi("hqdn3d"), "[0:v][1:v][2:v]hstack=3")'),
@@ -369,7 +373,7 @@ def sound(name, graph, fmt="f32le", args="", convert="", src_fmt="flt", inputs=1
     return compare(got, want)
 
 
-def sound_jumps(name, graph, args=""):
+def sound_jumps(name, graph, args=", preroll=25"):
     """samples in any order are the ones of a run from the start"""
     full = hear(name + "_full", f'{AV}Lavfi(c, "{graph}", preroll=-1)')
     at = (200, 20, 150, 151, 3, 240, 100, 0)
@@ -420,11 +424,9 @@ CASES.update({
                                 hear(n + "w", f"{AV}c.ConvertAudioTo8bit()", "u8")),
     "a_mask": lambda n: prop(n, AV + 'c = Lavfi(c, "pan=5.1|FL=FL|FR=FR|FC=FL|LFE=FR|BL=FL|BR=FR")\nc', 'String(IsChannelMaskKnown()) + String(GetChannelMask())',
                              lambda l: set(l) == {"true63"}),
-    "a_jump_exact": lambda n: sound_jumps(n, "highpass=f=200"),
-    "a_jump_loudnorm": lambda n: sound_jumps(n, "loudnorm=I=-23,aresample=48000"),
     "a_jump_late": lambda n: sound_jumps(n, "volume=0.5,pan=stereo|c0=c1|c1=c0"),
     "a_jump_eval": lambda n: sound_jumps(n, "volume=volume='abs(sin(t))':eval=frame"),
-    "a_jump_resample": lambda n: sound_jumps(n, "aresample=44100,aresample=48000"),
+    "a_jump_exact": lambda n: sound_jumps(n, "highpass=f=200", ", preroll=-1"),
     "a_video_kept": lambda n: None if avs(n, AV + 'Lavfi(c, "volume=2")')[1] == avs(n + "w", AV + "c")[1] != [] else "picture changed",
     "a_source": lambda n: compare(hear(n, 'LavfiSource("sine=f=440:r=48000", duration=3)', "s16le"),
                                   raw([REF, "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3"], "s16le")),
@@ -439,7 +441,7 @@ CASES.update({
 })
 
 
-# Every filter of the look-back table: far jumps (graphs that start late) against a run that always starts at 0.
+# Far jumps (graphs that start late, with as much preroll as the filter looks back) against a run that always starts at 0.
 JUMPS = (55, 3, 40, 17, 59, 28, 1, 47, 33, 10)
 ARGS = {  # filters that need options, or do nothing without
     "alphaextract": ("yuva420p", ""), "boxblur": "2", "colorbalance": "rs=.3", "colorchannelmixer": ".5:.5",
@@ -460,10 +462,20 @@ TWO_IN = {"overlay": "[1:v]scale=100:80[s];[0:v][s]overlay=t*40:20", "blend": "b
           "vstack": "vstack", "xstack": "xstack=layout=0_0|w0_0", "alphamerge": "alphamerge"}
 
 
-def table():
-    t = (ROOT / "src/core/lookback.cpp").read_text()
-    spatial = re.findall(r'"(\w+)"', t[t.index("kSpatial[]"):t.index("struct Temporal")])
-    return spatial + re.findall(r'\{"(\w+)", \d', t)
+SPATIAL = """
+    alphaextract avgblur bilateral boxblur cas chromahold chromakey chromanr chromashift colorbalance
+    colorchannelmixer colorcontrast colorcorrect colorhold colorize colorkey colorlevels colormatrix colorspace
+    colortemperature convolution crop curves dctdnoiz deband deflate delogo despill dilation drawbox drawgrid
+    edgedetect epx eq erosion exposure extractplanes fieldorder fillborders format gblur geq gradfun grayworld
+    greyedge hflip hqx hsvhold hsvkey hue il inflate kirsch lenscorrection limiter lumakey lut lutrgb lutyuv
+    median monochrome negate nlmeans noformat null pad pixelize prewitt removegrain roberts rotate sab scale
+    scharr setdar setfield setparams setrange setsar shear shuffleplanes smartblur sobel split swapuv tonemap
+    transpose unsharp vflip vibrance xbr zscale avgblur_vulkan chromaber_vulkan flip_vulkan gblur_vulkan
+    hflip_vulkan hwdownload hwupload nlmeans_vulkan scale_vulkan transpose_vulkan v360_vulkan vflip_vulkan
+    aformat amerge anull asplit channelmap channelsplit dcshift join pan volume
+""".split()
+BACK = {"yadif": 2, "bwdif": 2, "bwdif_vulkan": 2, "overlay_vulkan": 1, "blend_vulkan": 1, "w3fdif": 2, "tblend": 1, "tmix": 5, "fps": 2,
+        "atadenoise": 7, "overlay": 1, "blend": 1, "hstack": 1, "vstack": 1, "xstack": 1, "maskedmerge": 1, "alphamerge": 1}
 
 
 def jumps(name, graph, fmt="yuv420p", clips=1, args="", rate=10, full_args="", fn="Lavfi"):
@@ -493,6 +505,7 @@ AUDIO = {"aformat": "sample_fmts=dblp", "amerge": None, "anull": "", "asplit": "
          "volume": "0.5"}
 
 
+
 VK_ARGS = {"scale_vulkan": "=200:100", "transpose_vulkan": "=1", "chromaber_vulkan": "=dist_x=2:dist_y=1", "bwdif_vulkan": "=1",
            "gblur_vulkan": "=3", "v360_vulkan": "=e:flat", "nlmeans_vulkan": "=s=3:p=3:r=5",
            "overlay_vulkan": "=x=20:y=20", "blend_vulkan": "=all_mode=average"}
@@ -500,41 +513,89 @@ VK_DOWN = ",hwdownload,format=yuv420p"
 
 
 def entry(f):
+    pre = f", preroll={BACK.get(f, 0)}"
     if f in ("hwupload", "hwdownload"):
-        return lambda n: jumps(n, "hwupload" + VK_DOWN)
+        return lambda n: jumps(n, "hwupload" + VK_DOWN, args=pre)
     if f.endswith("_vulkan"):
-        return lambda n: jumps(n, f + VK_ARGS.get(f, "") + VK_DOWN, fn="LavfiVk", clips=2 if f in ("overlay_vulkan", "blend_vulkan") else 1)
+        return lambda n: jumps(n, f + VK_ARGS.get(f, "") + VK_DOWN, fn="LavfiVk", clips=2 if f in ("overlay_vulkan", "blend_vulkan") else 1, args=pre)
     if f in AUDIO:
         a = AUDIO[f]
         g = f"[0:a][0:a]{f},pan=stereo|c0=c0|c1=c3" if a is None else f + ("=" if a and a[0] != "[" else "") + a
-        return lambda n: sound_jumps(n, g)
+        return lambda n: sound_jumps(n, g, "")
     a = ARGS.get(f, "")
     fmt, a = a if isinstance(a, tuple) else ("yuv420p", a)
     if f == "maskedmerge":
-        return lambda n: jumps(n, f, clips=3, rate=25)
+        return lambda n: jumps(n, f, clips=3, rate=25, args=pre)
     if f in TWO_IN:
-        return lambda n: jumps(n, TWO_IN[f], clips=2, rate=25 if "stack" in f else 10)
-    return lambda n: jumps(n, f + ("" if not a or a[0] == "[" else "=") + a, fmt)
+        return lambda n: jumps(n, TWO_IN[f], clips=2, rate=25 if "stack" in f else 10, args=pre)
+    return lambda n: jumps(n, f + ("" if not a or a[0] == "[" else "=") + a, fmt, args=pre)
 
 
-CASES.update({f"back_{f}": entry(f) for f in table()})
+CASES.update({f"back_{f}": entry(f) for f in SPATIAL + list(BACK)})
+
+
+def late_sound(name, graph, late, lengths=(90,), bits="", args=""):
+    """far jumps in long sound give the samples of a run from the start; late: whether graphs start late"""
+    s = "".join(f'c{i} = LavfiSource("anoisesrc=r=48000:a=0.5:seed={i + 1}:d={d}[a];anoisesrc=r=48000:a=0.4:seed={i + 11}:d={d}[b];'
+                f'[a][b]amerge,aformat=sample_fmts=flt", duration={d}){bits}\n' for i, d in enumerate(lengths))
+    log = OUT / f"{name}.csv"
+    log.unlink(missing_ok=True)
+    clips = ", ".join(f"c{i}" for i in range(len(lengths)))
+    fmt, size = ("s16le", 2) if bits else ("f32le", 4)
+    want = hear(name + "_full", f'{s}Lavfi({clips}, "{graph}", duration={lengths[0]}, preroll=-1)', fmt)
+    # (blocks of the graph have 1024 samples: places at their edges and inside; back, ahead, near, beyond the ends)
+    at = [x for x in (70 * 48000 + 5, 2 * 48000, 1024 * 1500 - 1, 1024 * 3000, 61 * 48000 + 77, 20 * 48000, 0, 34 * 48000 + 1, 45 * 48000 - 300,
+                      1024 * 4000 + 1023, 39 * 48000 + 11, 89 * 48000)]
+    got = hear(name, f'{s}c = Lavfi({clips}, "{graph}", duration={lengths[0]}, log="{log}"{args})\n' + " ++ ".join(f"c.AudioTrim({x / 48000!r}, {(x + 3000) / 48000!r})" for x in at), fmt)
+    frame = 2 * size
+    parts = [want[x * frame:(x + 3000) * frame] for x in at]
+    if len(want) != lengths[0] * 48000 * frame or not any(parts[1]):
+        return f"bad reference, {len(want)} bytes"
+    if got != b"".join(parts):
+        n = 3000 * frame
+        return f"{len(got)} bytes, wrong at {[x / 48000 for i, x in enumerate(at) if got[i * n:(i + 1) * n] != parts[i]]} s"
+    if ("before the wanted place" in log.read_text()) != late:
+        return "starts late" if not late else "never starts late"
+
+
+EQUAL, SHORT2 = (90, 90), (90, 40)
+JOINED = ",pan=stereo|c0=c0|c1=c3"
+CASES.update({f"lates_{k}": lambda n, a=a: late_sound(n, *a) for k, a in {
+    # every sample by itself: exact without preroll
+    "volume": ("volume=0.5", True), "s16": ("volume=0.5,channelmap=1|0", True, (90,), ".ConvertAudioTo16bit()"),
+    "formats": ("aformat=sample_fmts=s16,aresample=48000,volume=0.7,aformat=sample_fmts=dblp", True),
+    "eval": ("volume='abs(sin(t))':eval=frame", True), "enable": ("volume=0.2:enable='between(t,30,61.5)'", True),
+    "split": ("asplit[a][b];[a]volume=0.3[c];[c][b]join=inputs=2" + JOINED, True),
+    "amerge": ("amerge" + JOINED, True, EQUAL), "join": ("join=inputs=2" + JOINED, True, EQUAL), "amix": ("amix", True, EQUAL),
+    # the second clip has ended: nothing of its end is mixed in at the wrong place
+    "amerge_short": ("amerge" + JOINED, True, SHORT2), "join_short": ("join=inputs=2" + JOINED, True, SHORT2),
+    "amix_short": ("amix=normalize=0", True, SHORT2),
+    # exact on demand
+    "highpass": ("highpass=f=200", False, (90,), "", ", preroll=-1"), "resample": ("aresample=44100,aresample=48000", False, (90,), "", ", preroll=-1"),
+    # sound made in the graph has no place in time of its own
+    "source": ("anoisesrc=r=48000:a=0.1:seed=5,aformat=channel_layouts=stereo[s];[0:a][s]amix=duration=first", False),
+    "atempo": ("atempo=2", False), "delay": ("adelay=1000:all=1", False),
+}.items()})
 CASES.update({
     # starting late would be wrong here: has to run from the start
-    "late_frame_number": lambda n: jumps(n, "hue=h=n*3"),
-    "late_enable_n": lambda n: jumps(n, "hflip=enable='gt(n,20)'"),
-    "late_unknown": lambda n: jumps(n, "hqdn3d,gblur"),
+    "late_frame_number": lambda n: jumps(n, "hue=h=n*3", args=", preroll=-1"),
+    "late_enable_n": lambda n: jumps(n, "hflip=enable='gt(n,20)'", args=", preroll=-1"),
+    "late_unknown": lambda n: jumps(n, "hqdn3d,gblur", args=", preroll=-1"),
     "late_setpts": lambda n: jumps(n, "setpts=PTS-STARTPTS,gblur", args=", preroll=2"),
     "late_trim": lambda n: same(
         n, "trim=start_frame=5", args=", frames=55, cache=1, preroll=2", post=".Reverse()", pick=rev),
     "late_mixed_rates": lambda n: jumps(n, "hstack", clips=2, args=", frames=60, preroll=2", full_args=", frames=60"),
     "late_inner_rate": lambda n: jumps(n, "[0:v]fps=10[x];[1:v][x]hstack", clips=2, rate=25, args=", preroll=2"),
-    "late_tblend_chain": lambda n: jumps(n, "tblend=average,yadif=1"),
+    "late_tblend_chain": lambda n: jumps(n, "tblend=average,yadif=1", args=", preroll=4"),
+    # these change the timing: they start at 0 whatever preroll says
+    **{f"late_timing_{g.split('=')[0]}": lambda n, g=g: jumps(n, g, args=", frames=50", full_args=", frames=50")
+       for g in ("random=frames=20:seed=3", "dejudder", "zoompan=z=1.1:d=1:s=320x240", "setpts=PTS+100", "select='mod(n,2)'")},
     "late_short_overlay": lambda n: short(n, "overlay=20:20"),
     "late_short_blend": lambda n: short(n, "blend=average"),
     "late_short_overlay_vulkan": lambda n: short(n, "overlay_vulkan=x=20:y=20" + VK_DOWN, "LavfiVk"),
     "late_short_blend_vulkan": lambda n: short(n, "blend_vulkan=all_mode=average" + VK_DOWN, "LavfiVk"),
     "err_vk_matrix": lambda n: error(n, f"LavfiVk({src('yuv420p')}, {src('yuv420p', 'smptebars')}, \"overlay_vulkan{VK_DOWN}\")", "_ColorRange"),
-    "late_chain": lambda n: jumps(n, "yadif=1,tmix=4,scale=200:100,fps=25"),
+    "late_chain": lambda n: jumps(n, "yadif=1,tmix=4,scale=200:100,fps=25", args=", preroll=8"),
 })
 
 

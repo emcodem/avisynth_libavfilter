@@ -1,6 +1,6 @@
 #include "core/engine.h"
 
-#include "core/lookback.h"
+#include "core/timing.h"
 
 extern "C" {
 #include <libavfilter/buffersink.h>
@@ -218,10 +218,15 @@ void Engine::find_preroll() {
   for (const Pad& p : pads_)
     if (p.video && (!rate.num || av_cmp_q(pad_rate(p), rate) < 0)) rate = pad_rate(p);
   if (!rate.num) rate = clips_[pads_[0].clip].video ? clips_[pads_[0].clip].video->fps : AVRational{25, 1};
-  const int64_t back = opt_.preroll >= 0 ? opt_.preroll : lookback(graph_.get(), desc_);
-  if (back < 0) return;
   late_start_ = true;
-  back_ = to_time(back, rate);
+  back_ = to_time(opt_.preroll, rate);
+}
+
+bool Engine::widen(int64_t late, AVRational rate) {
+  const AVRational more{2, 5};  // (rounding when the rate changes, a filter that swallows its first frames)
+  if (widened_ || late <= 0 || late > to_units(more, rate, AV_ROUND_UP)) return false;
+  back_ = av_add_q(back_, more);
+  return widened_ = true;
 }
 
 AVRational Engine::start_for(int64_t wanted, AVRational rate) const {
@@ -370,9 +375,15 @@ void Engine::open(AVRational start) {
 
   if (start.num > 0)
     for (Pad& p : pads_) {
-      // (a clip that has ended by then still gives its last frame: overlay, blend, ... go on with it)
-      p.next = std::min(to_units(start, pad_rate(p), AV_ROUND_DOWN), std::max<int64_t>(pad_length(p) - 1, 0));
+      const int64_t there = to_units(start, pad_rate(p), AV_ROUND_DOWN);
+      // A clip that has ended by then still gives its last picture: overlay, blend, ... go on with it. Its last sound only
+      // when nothing else is left: amerge, join, amix pair samples without a look at their times.
+      const bool others = std::any_of(pads_.begin(), pads_.end(), [&](const Pad& o) {
+        return to_units(start, pad_rate(o), AV_ROUND_DOWN) < pad_length(o);
+      });
+      p.next = std::min(there, std::max<int64_t>(pad_length(p) - 1, 0));
       if (!p.video) p.next -= p.next % kAudioBlock;
+      if (!p.video && there >= pad_length(p) && others) p.next = pad_length(p);
       started_late_ |= p.next > 0;
     }
 }
@@ -496,12 +507,17 @@ std::vector<Span> Plan::spans(int64_t from, int64_t to) const {
   return out;
 }
 
-std::vector<std::pair<size_t, int64_t>> Plan::wanted(int64_t n) const {
+std::vector<std::pair<size_t, int64_t>> Plan::wanted(int64_t n, int64_t reach) const {
   constexpr int64_t kMost = 8;  // per input
   std::vector<std::pair<size_t, int64_t>> out;
-  for (const Span& s : spans(n, n))
-    if (s.video)
-      for (int64_t i = std::max(s.from, s.to - kMost + 1); i <= s.to; ++i) out.emplace_back(s.clip, i);
+  for (const Span& s : spans(n, n)) {
+    if (!s.video) continue;
+    int64_t had = 0;
+    for (const Input& in : inputs)
+      if (in.video && in.clip == s.clip) had = std::max(had, last < 0 ? 0 : to_units(to_time(last, rate), in.rate, AV_ROUND_DOWN) + in.ahead);
+    if (s.to > had + reach) continue;
+    for (int64_t i = std::max(s.from, s.to - kMost + 1); i <= s.to; ++i) out.emplace_back(s.clip, i);
+  }
   return out;
 }
 
@@ -556,9 +572,10 @@ void VideoEngine::run_to(int64_t n, void* host) {
     if (!f) break;
     if (started_late_ && cache_.empty() && next_ == 0) {
       next_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX : index_of(*f) - first_index_;
-      if (next_ < 0 || next_ > n) {  // the wanted frame does not come from there: from the start
-        restart(0);
-        must_reach_ = n;
+      if (next_ < 0 || next_ > n) {  // the wanted frame does not come from there: from earlier, or from the start
+        const bool earlier = next_ >= 0 && widen(next_ - n, fps_);
+        restart(earlier ? n : 0);
+        if (!earlier) must_reach_ = n;
         continue;
       }
     }
@@ -570,10 +587,31 @@ void VideoEngine::run_to(int64_t n, void* host) {
       continue;
     }
     cache_.push_back({next_++, std::move(f)});
-    const auto more = static_cast<int64_t>(cache_.size()) - opt_.cache;
-    if (more > (cache_.front().used ? 0 : keep_unused_)) cache_.pop_front();
-    if (more > 1 && cache_.front().used) cache_.pop_front();  // back to the normal size, step by step
+    shrink();
   }
+}
+
+void VideoEngine::shrink() {
+  const auto newest = cache_.end() - 1;  // (always stays)
+  const auto oldest = [&] {  // that nobody waits for; or the newest
+    return std::find_if(cache_.begin(), newest, [&](const Cached& c) {
+      return c.frame && (c.used || !std::binary_search(open_requests_.begin(), open_requests_.end(), c.n));
+    });
+  };
+  const auto more = std::count_if(cache_.begin(), cache_.end(), [](const Cached& c) { return !!c.frame; }) - int64_t{opt_.cache};
+  if (more <= 0) return;
+  auto c = oldest();
+  if (c != newest && more > (c->used ? 0 : keep_unused_)) c->frame.reset();
+  c = oldest();
+  if (c != newest && more > 1 && c->used) c->frame.reset();  // back to the normal size, step by step
+  while (!cache_.front().frame) cache_.pop_front();
+}
+
+bool VideoEngine::is_jump(int64_t n, int64_t coming) const {
+  const int64_t step = opt_.cache + std::max(keep_unused_, disorder_) + to_units(back_, fps_, AV_ROUND_UP);
+  for (const int64_t open : open_requests_)
+    if (open > coming && open < n && open <= coming + step) coming = open;
+  return n > coming + step;
 }
 
 const AVFrame* VideoEngine::get(int64_t n, void* host) {
@@ -581,8 +619,8 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
   try {
     // (a graph that an input frame has stopped is on its way to valid_from_ or must_reach_: go on with it)
     const int64_t coming = ended_ ? next_ : std::max(next_, valid_from_);
-    const bool too_early = cache_.empty() ? n < coming : n < cache_.front().n;
-    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && n > coming + opt_.cache + keep_unused_ + to_units(back_, fps_, AV_ROUND_UP);
+    const bool too_early = cache_.empty() ? n < coming : n < cache_.front().n || (n <= cache_.back().n && !cache_[static_cast<size_t>(n - cache_.front().n)].frame);
+    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && is_jump(n, coming);
     if (!graph_ || too_early || far_ahead) restart(n);
     run_to(n, host);
     // The graph ended before frame n: its last frame, from a graph that starts early enough for that one. If nothing
@@ -662,7 +700,8 @@ void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
   try {
     // (a graph that an input has stopped is on its way to goal_ or must_reach_: go on with it)
     const int64_t coming = std::max(next_, goal_), have = blocks_.empty() ? coming : blocks_.front().at;
-    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && start > coming + std::max<int64_t>(rate_, disorder_) + to_units(back_, {rate_, 1}, AV_ROUND_UP);
+    // (only behind what is kept: two readers of one clip would make graphs by turns)
+    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && start > coming + keep + to_units(back_, {rate_, 1}, AV_ROUND_UP);
     if (!graph_ || start < have || far_ahead) restart(start);
     for (const Block& b : blocks_) copy(b.frame, b.at, dst, start, count);
     while (!ended_ && next_ < start + count) {
@@ -672,8 +711,9 @@ void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
         next_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX
                                          : av_rescale_q(f->pts, av_buffersink_get_time_base(sink_), {1, rate_});
         if (next_ < 0 || next_ > start) {
-          restart(0);
-          must_reach_ = start;
+          const bool earlier = next_ >= 0 && widen(next_ - start, {rate_, 1});
+          restart(earlier ? start : 0);
+          if (!earlier) must_reach_ = start;
           continue;
         }
       }

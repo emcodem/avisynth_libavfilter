@@ -28,12 +28,11 @@ Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. M
 
 ## Seeking
 
-- `waveform`, `vectorscope`, `drawtext`, `libplacebo` are not in the look-back table: the samples use `preroll=1`. Could be
-  added, each with its test (`drawtext` not with `%{n}`; `signalstats` compares with the frame before).
-
-- Sound always runs from the start after a jump back by more than about 10 s, and runs over everything before a jump ahead,
-  unless `preroll` is given: `lookback()` does not know `abuffer` and `abuffersink`, so the table's sound filters have no
-  effect. Under AviSynth too.
+- When mvtools drops a GPU frame of `LavfiVk` and wants it again, that is a jump back, and the next request a jump ahead: filters
+  with a memory start cold twice, also while encoding. Only when GPU memory is short. `preroll` helps; a second graph for such
+  frames would be exact for the frames after.
+- `overlay_vulkan` (N-130772) gives wrong times when the clips have different frame rates: runs from frame 0. Not reported.
+- Live sources: not tested.
 
 ## Linux
 

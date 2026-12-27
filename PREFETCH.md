@@ -5,8 +5,10 @@ Goal: scripts with `Lavfi` use the whole machine under `Prefetch(n)`, with the s
 ## How it works
 
 - An engine (`src/core/engine.h`) runs one FFmpeg graph, forwards only, one call at a time. The last `cache` output frames
-  are kept (16, `LavfiVk` 6). A request for an older one makes a new graph: from just before the frame if the look-back is
-  known, otherwise from frame 0.
+  are kept (16, `LavfiVk` 6). A request for an older one makes a new graph that starts at the wanted frame (README, Seeking). So
+  no request that is only out of order may look like a jump: that would be a cold start in the middle of an encode.
+- Therefore input is fetched ahead only as far as there are threads (`Plan::wanted`): the filter before surely keeps that much.
+  VapourSynth does not put requests in order; there the engine knows the open ones (`VideoEngine::expect`).
 - `Prefetch(n)` works on up to 2n frames ahead (its third argument). Requests can arrive in any order.
 - The filter is `MT_NICE_FILTER`; `VideoStream` in `src/avs/plugin.cpp` puts the requests in order. A request counts from its
   arrival. It fetches the input frames it probably needs (`Plan::wanted`), waits until no lower frame is waiting, runs the engine
@@ -197,7 +199,7 @@ More than 4 threads were slower, over ssh (6 threads: 49 fps, 4: 58). `python te
 
 ## Strategy
 
-(The pool in this section is not built, see above.)
+(The pool in this section is not built, see above. The table of look-backs it builds on was removed on 2026-12-27.)
 
 **What is allowed comes from knowledge, how much is used comes from measuring.** A wrong guess about speed costs time; a wrong
 guess about look-back gives wrong pictures.

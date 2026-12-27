@@ -1,9 +1,9 @@
 // Runs one output of an FFmpeg filter graph for a host that asks for frames or samples by number.
 //
 // A graph only runs forwards. The newest part of the output is kept; a request before it makes a new graph and runs it
-// again, so that the output never depends on the order of the requests. When every filter is known to look back only a
-// little (lookback.cpp), the new graph starts just before the wanted place, otherwise at 0. preroll sets the distance
-// by hand. Not thread-safe: one call at a time per engine.
+// from the wanted place on, as FFmpeg's player does after a seek; so does one far ahead. The filters then know nothing
+// of what was before: preroll feeds them some of it first. Only graphs with filters that change the timing always start
+// at 0 (timing.h). Not thread-safe: one call at a time per engine.
 //
 // Every output of a graph has an engine and a graph of its own, made of the filters that output depends on only.
 #pragma once
@@ -70,7 +70,7 @@ struct Clip {
   std::optional<AudioInput> audio;
 };
 
-constexpr int64_t kFromStart = -1, kAuto = -2;
+constexpr int64_t kFromStart = -1;
 
 struct Options {
   // the device (AVHWDeviceContext) for filters that want one, asked for when a graph has such filters
@@ -78,7 +78,7 @@ struct Options {
   AVRational duration{0, 0};  // of the output, in seconds; den 0: work it out
   int64_t frames = -1;        // the same in output frames (video)
   bool count = false;         // work it out by running the graph to its end once
-  int64_t preroll = kAuto;    // video frames to start before a wanted place; kAuto: see above; kFromStart: from 0
+  int64_t preroll = 0;        // video frames to start before a wanted place; kFromStart: always at 0
   int cache = 16;             // output frames kept
   int threads = 0;            // for the filters; 0: automatic
 };
@@ -110,8 +110,9 @@ struct Plan {
 
   // The input that the output from .. to probably adds to that of the output before it. A guess.
   std::vector<Span> spans(int64_t from, int64_t to) const;
-  // The same for output frame n and the video inputs (clip, frame).
-  std::vector<std::pair<size_t, int64_t>> wanted(int64_t n) const;
+  // The same for output frame n and the video inputs (clip, frame), but none more than `reach` ahead of what the engine
+  // has had: a filter before this one keeps only so many frames that nobody has asked for yet.
+  std::vector<std::pair<size_t, int64_t>> wanted(int64_t n, int64_t reach) const;
 };
 
 // An input that has nothing yet can throw something that is not an Error: the graph stays as it is, and get() called again
@@ -147,6 +148,9 @@ class Engine {
   bool started_late_ = false;  // the current graph does not start at 0
   bool late_start_ = false;    // graphs may start late
   AVRational back_{0, 1};      // by this time before the wanted one
+  // The first frame or sample of a graph that started late came after the wanted one, by so much. True: graphs start a bit
+  // earlier from now on, try again. False: that was tried, or the times are strange: from the start.
+  bool widen(int64_t late, AVRational rate);
   std::unique_ptr<SlicePool> pool_;  // outlives the graphs
   struct GraphDeleter {
     void operator()(AVFilterGraph* g) const { avfilter_graph_free(&g); }
@@ -169,6 +173,7 @@ class Engine {
   bool same_rates() const;
   void check_length_known() const;
 
+  bool widened_ = false;
   bool hungry_ = false;  // the graph waits for input
   std::string desc_;
   int output_;
@@ -195,12 +200,19 @@ class VideoEngine : public Engine {
   // So many frames more than the cache holds are kept as long as nobody has asked for the oldest: with several threads
   // the requests do not come in order.
   void keep_unused(int64_t frames) { keep_unused_ = frames; }
+  // Requests can be so many frames out of order: that is no jump.
+  void expect_disorder(int64_t frames) { disorder_ = frames; }
+  // The frames others are waiting for at the moment, sorted: they are kept until they are asked for, and a frame behind
+  // them is no jump.
+  void expect(std::vector<int64_t> open) { open_requests_ = std::move(open); }
 
  private:
   void set_sink_formats(AVFilterContext* sink) override;
   int64_t units(const AVFrame&) const override { return 1; }
   void restart(int64_t wanted);
   void run_to(int64_t n, void* host);
+  void shrink();
+  bool is_jump(int64_t n, int64_t coming) const;
   int64_t index_of(const AVFrame& f) const;  // the number a frame has by its time
 
   std::vector<AVPixelFormat> formats_;
@@ -217,8 +229,9 @@ class VideoEngine : public Engine {
     FramePtr frame;
     bool used = false;
   };
-  std::deque<Cached> cache_;  // consecutive numbers, the newest last
-  int64_t keep_unused_ = 0;
+  std::deque<Cached> cache_;  // consecutive numbers, the newest last; without a picture where that was dropped already
+  std::vector<int64_t> open_requests_;
+  int64_t keep_unused_ = 0, disorder_ = 0;
 };
 
 class AudioEngine : public Engine {

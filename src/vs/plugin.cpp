@@ -33,6 +33,7 @@ extern "C" {
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -457,10 +458,16 @@ class Stream {
       vsapi->setFilterError((std::string("lavfi: ") + e.what()).c_str(), ctx);
     }
     if (done) {
+      s.finish(n);
       delete request;
       *data = nullptr;
     }
     return out;
+  }
+
+  std::vector<int64_t> open_requests() {
+    std::lock_guard<std::mutex> l(plan_lock_);
+    return {open_.begin(), open_.end()};
   }
 
   std::vector<Node> nodes_;  // the clips, then the sounds
@@ -469,22 +476,42 @@ class Stream {
   lavfi::Plan plan_;  // of the engine, after its last run
   char kind_ = 'V';   // in the log
   bool read_on_ = true;  // see Request::ahead
+  int64_t reach_ = INT64_MAX / 4;  // clips: so far ahead of the engine a filter before this one surely keeps its frames
 
  private:
+  void finish(int n) {
+    std::lock_guard<std::mutex> l(plan_lock_);
+    if (const auto i = open_.find(n); i != open_.end()) open_.erase(i);
+  }
+
   // Both: true when the request is finished; false when it has asked for input frames.
   bool begin(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
     const auto [from, to] = range(n);
     r.times.kind = kind_;
     r.times.n = from;
     r.times.arrived = Clock::now();
+    {
+      std::lock_guard<std::mutex> l(plan_lock_);
+      open_.insert(n);
+    }
     if (source_) return go_on(n, r, ctx, core, out);
     std::vector<Key> want;
     {
       std::lock_guard<std::mutex> l(plan_lock_);  // (another request may be running the engine)
-      want = keys(plan_.spans(from, to), 8, true);
+      const auto had = [&](size_t clip) {
+        int64_t m = 0;
+        for (const auto& i : plan_.inputs)
+          if (i.video && i.clip == clip && plan_.last >= 0) m = std::max(m, av_rescale_q(plan_.last, av_inv_q(plan_.rate), av_inv_q(i.rate)) + i.ahead);
+        return m;
+      };
+      std::vector<lavfi::Span> spans = plan_.spans(from, to);
+      spans.erase(std::remove_if(spans.begin(), spans.end(), [&](const lavfi::Span& s) { return s.video && s.to > had(s.clip) + reach_; }), spans.end());
+      want = keys(spans, 8, true);
       if (want.empty()) {  // probably made already; but a request has to ask for something before its turn
         const auto& i = plan_.inputs[0];
-        const int64_t at = std::clamp<int64_t>(av_rescale_q(from, av_inv_q(plan_.rate), av_inv_q(i.rate)), 0, i.length - 1);
+        int64_t at = av_rescale_q(from, av_inv_q(plan_.rate), av_inv_q(i.rate));
+        if (i.video) at = std::min(at, had(i.clip) + 1);  // (the next one the graph takes)
+        at = std::clamp<int64_t>(at, 0, i.length - 1);
         want = keys({{i.clip, i.video, at, at}}, 1, true);
       }
     }
@@ -573,7 +600,8 @@ class Stream {
   }
 
   bool source_ = false;
-  std::mutex plan_lock_;
+  std::mutex plan_lock_;  // also of open_
+  std::multiset<int64_t> open_;  // requests that are not finished
 };
 
 class VideoStream : public Stream {
@@ -608,6 +636,8 @@ class VideoStream : public Stream {
     // about as many requests as threads are under way
     const int64_t bytes = av_image_get_buffer_size(format, vi_.width, vi_.height, 1);
     const int64_t most = int64_t{vulkan ? 256 : 1024} << 20;
+    engine_->expect_disorder(int64_t{2} * info.numThreads);
+    reach_ = info.numThreads;
     engine_->keep_unused(std::min<int64_t>(int64_t{2} * info.numThreads, most / std::max<int64_t>(bytes, 1)));
   }
 
@@ -620,6 +650,7 @@ class VideoStream : public Stream {
     return vsapi->createVideoFilter2(name, &vi_, get_frame, free, mode, deps.data(), n, this, core);
   }
   const VSFrame* make(int n, Host& host, Clock::time_point& made) override {
+    engine_->expect(open_requests());
     const FramePtr f(av_frame_clone(engine_->get(n, &host)));
     if (!f) throw Error("out of memory");
     made = Clock::now();

@@ -83,6 +83,16 @@ def same(graph, fmt="yuv420p", names=("testsrc2",), out=None, tail=0, **args):
     return equal(md5s(core.lavfi.Filter(clips, graph, **args)), ref(graph, fmt, names, out=out), tail)
 
 
+def sparse(step):
+    """skipped frames, two filters with a memory: no request in disorder may look like a jump"""
+    make = lambda: core.lavfi.Filter(core.lavfi.Filter(src(n=400), "hqdn3d"), "hqdn3d")[1::step]
+    want = with_threads(1, lambda: md5s(make()))
+    for t in (4, 24, 4, 24):
+        got = with_threads(t, lambda: md5s(make()))
+        if got != want:
+            return f"{t} threads: {sum(a != b for a, b in zip(got, want))} of {len(want)} frames differ"
+
+
 def jumps(graph, n=400, make=None, **args):
     """scattered requests give the frames a run from start to end gives"""
     make = make or (lambda: core.lavfi.Filter(src(n=n), graph, **args))
@@ -309,7 +319,7 @@ def two_sounds():
 
 def picture_of(graph, d=6.0):
     """sound in, picture out"""
-    make = lambda: core.lavfi.Filter(audio=core.lavfi.Source(tone(d=d), duration=d), graph=graph)
+    make = lambda: core.lavfi.Filter(audio=core.lavfi.Source(tone(d=d), duration=d), graph=graph, preroll=-1)
     return equal(md5s(make()), lines(["-filter_complex", f"{tone(d=d)},{graph}[o]", "-map", "[o]", "-fps_mode", "passthrough"]), 3) or \
         jumps(graph, make=make)
 
@@ -326,14 +336,14 @@ def short_end():
 def bad_sound():
     """an error in an input frame comes out as an error, and the filter works on"""
     quiet, loud = (core.std.BlankAudio(length=3072 * 40, waveform="sine", amplitude=x) for x in (0.01, 0.9))
-    good = core.std.AudioSplice([quiet, loud, quiet])
+    good = core.std.AudioSplice([quiet, loud] + [quiet] * 8)
     for g, preroll in ("volume=0.5", 0), ("highpass=f=200", -1):
         c, want = (core.lavfi.Filter(audio=core.std.AudioGain(good, [x], overflow_error=1), graph=g, preroll=preroll) for x in (2.0, 1.0))
         c.get_frame(3)
         e = error(lambda: c.get_frame(50), "clipping")
         if e or c.get_frame(20)[0].tolist() == want.get_frame(20)[0].tolist() or not any(packed(c.get_frame(20))):
             return e or "wrong samples after the error"
-        if not preroll and not any(packed(c.get_frame(100))):
+        if not preroll and not any(packed(c.get_frame(350))):  # (a jump: more than 10 s)
             return "nothing after the broken part"
 
 
@@ -401,10 +411,12 @@ SOUND_TESTS = {
     "a_between_vs": lambda: alike(heard(core.lavfi.Filter(audio=core.std.AudioTrim(core.lavfi.Source(tone(), duration=3.0), first=1000), graph="volume=0.5")),
                                   ref_sound(tone() + ",atrim=start_sample=1000,volume=0.5")),
     **{f"a_jumps_{k}_{t}": lambda g=g, i=i, t=t, d=d: with_threads(t, lambda: filter_jumps(g, i, d)) for t in (24, 3) for k, g, i, d in (
-        ("volume", "volume=0.5", 1, 30), ("highpass", "highpass=f=200", 1, 30), ("loudnorm", "loudnorm=I=-23,aresample=48000", 1, 12),
+        ("volume", "volume=0.5", 1, 30),
         ("two", "[0:a]volume=0.4[a];[a][1:a]amerge,pan=stereo|c0=c0|c1=c3", 2, 30))},
     **{f"a_jumps_preroll_{t}": lambda t=t: with_threads(t, lambda: filter_jumps("[0:a]volume=0.4[a];[a][1:a]amerge,pan=stereo|c0=c0|c1=c3", 2, preroll=0))
        for t in (24, 3)},
+    **{f"a_jumps_{k}_{t}": lambda g=g, t=t, d=d: with_threads(t, lambda: filter_jumps(g, 1, d, preroll=-1)) for t in (24, 3) for k, g, d in (
+        ("highpass", "highpass=f=200", 30), ("loudnorm", "loudnorm=I=-23,aresample=48000", 12))},
     "a_jumps_count": lambda: filter_jumps("atempo=1.5", count=True),
     "a_jumps_source": lambda: sound_jumps(lambda: core.lavfi.Source(tone(d=15), duration=15.0)),
     "av_both": both,
@@ -512,7 +524,7 @@ def vk_props(gpu):
 def vk_jumps(graph, threads):
     before, core.num_threads = core.num_threads, threads
     try:
-        return jumps(graph, make=lambda: down(core.lavfi.FilterVk(up(src(n=400)), graph)))
+        return jumps(graph, make=lambda: down(core.lavfi.FilterVk(up(src(n=400)), graph, preroll=2 if "bwdif" in graph else -1)))
     finally:
         core.num_threads = before
 
@@ -632,12 +644,14 @@ TESTS = {
                                 ref("hqdn3d,vflip,hqdn3d")),
     "no_cache": lambda: same("hqdn3d", cache=1),
     "one_thread": lambda: same("gblur", threads=1),
+    "sparse_4": lambda: sparse(4),
+    "sparse_12": lambda: sparse(12),
     "jumps_gblur": lambda: jumps("gblur"),
-    "jumps_yadif": lambda: jumps("yadif=1"),
-    "jumps_tmix": lambda: jumps("tmix=5"),
-    "jumps_fps": lambda: jumps("fps=50"),
-    "jumps_hqdn3d": lambda: jumps("hqdn3d"),
-    "jumps_cache_1": lambda: jumps("tmix=5", cache=1),
+    "jumps_yadif": lambda: jumps("yadif=1", preroll=2),
+    "jumps_tmix": lambda: jumps("tmix=5", preroll=5),
+    "jumps_fps": lambda: jumps("fps=50", preroll=2),
+    "jumps_hqdn3d": lambda: jumps("hqdn3d", preroll=-1),
+    "jumps_cache_1": lambda: jumps("tmix=5", cache=1, preroll=5),
     "jumps_short_end": lambda: jumps("trim=end_frame=300", frames=400, preroll=2),
     "jumps_shifted": lambda: jumps("setpts=PTS+100", frames=400, preroll=2),
     "error_graph": lambda: error(lambda: core.lavfi.Filter(src(), "nosuchfilter"), "nosuchfilter"),

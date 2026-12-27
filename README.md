@@ -38,15 +38,19 @@ graph ends earlier, its last frame is repeated, or silence follows; a longer end
 ...) and for sources it has to be given: `frames=N`, `duration=seconds`, or `count=true`, which runs the graph once to its end when the
 script is opened.
 
-**Seeking.** A graph only runs forwards. The last `cache` (16) output frames are kept; any other jump needs a new graph
-or the frames in between. A frame never depends on the order of the requests:
+**Seeking.** Frames that are asked for in order go through one graph, as in FFmpeg. A graph only runs forwards; the last `cache`
+(16) output frames and the last 10 s of sound are kept. A jump back behind them, or ahead by more than that, makes a new graph
+that starts at the wanted frame, as FFmpeg's player does when you seek.
 
-- The plugin knows for about 100 filters how far back they look (`src/core/lookback.cpp`: `gblur`, `scale`, `eq`,
-  `yadif`, `overlay`, ...). If a graph has only such filters, it starts just before the wanted frame: jumps are fast.
-- Otherwise (`hqdn3d`, a filter not in that list, an expression with the frame number `n`) it runs from frame 0, which
-  can take long. `preroll=N` starts N frames before the wanted frame instead: use it for scrubbing. The pixels can
-  then differ from a run from the start. `preroll=-1` always runs from frame 0.
-- With filters that change the timing (`trim`, `setpts`, `select`, `concat`, ...) it always runs from frame 0.
+- The filters then know nothing of the frames before: right after a jump `yadif`, `tmix`, `hqdn3d`, `loudnorm`, ... give a
+  slightly different result than in a run from the start. `Lavfi(...).Trim(10000, 0)` is such a jump, `Trim` before `Lavfi` is not.
+- `preroll=N` feeds the N frames before the wanted one first and throws their result away. Useful: 0 for `scale` or `volume`,
+  2 for `yadif` and `bwdif`, 5 for `tmix=5`, more for a long memory (`hqdn3d`, `highpass`, `loudnorm`). It costs N frames per
+  jump, and nothing in a run from the start. Sound counts in frames of the clip too, without a picture 25 per second.
+- `preroll=-1` runs from frame 0 after every jump: exactly the result of a run from the start, but slow. For what counts frames
+  (`fade`, expressions with `n`, `drawtext` with `%{n}`), and for scripts that jump while encoding (`Reverse()`).
+- Filters that change the timing (`trim`, `setpts`, `select`, `concat`, `atempo`, ...; `src/core/timing.cpp`) always run from
+  frame 0. Better use AviSynth's own `Trim`, `AssumeFPS`, `SelectEvery`, `TimeStretch`.
 
 Encoding from start to end never restarts.
 

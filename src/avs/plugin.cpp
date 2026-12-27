@@ -23,6 +23,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -449,6 +450,7 @@ class VideoStream {
 
   PVideoFrame get(int n, const VideoInfo& vi, IScriptEnvironment* env) {
     lavfi::Trace::Request r{'V', n, Clock::now(), {}, {}, {}, {}};
+    threads_ = std::max(threads_.load(), static_cast<int64_t>(env->GetEnvProperty(AEP_FILTERCHAIN_THREADS)));
     Turn turn(*this, n);
     const Fetched fetched(*this, turn.wanted, env);
     r.fetched = Clock::now();
@@ -474,7 +476,7 @@ class VideoStream {
       std::lock_guard<std::mutex> l(s_.m_);
       if (!urgent_) at_ = s_.waiting_.insert(n_);
       s_.overlap_ = std::max(s_.overlap_, s_.waiting_.size());
-      wanted = s_.plan_.wanted(n_);
+      wanted = s_.plan_.wanted(n_, s_.together());
     }
     ~Turn() { end(); }
     Turn(const Turn&) = delete;
@@ -487,6 +489,7 @@ class VideoStream {
       });
       s_.busy_ = has_turn_ = true;
       s_.engine_->keep_unused(s_.unused_frames());
+      s_.engine_->expect_disorder(s_.together() > 1 ? 2 * s_.together() : 0);
     }
     void end() {
       if (ended_) return;
@@ -549,13 +552,16 @@ class VideoStream {
     return ref;
   }
 
+  // requests at a time: as many as Prefetch has threads, or more when there are several of them; 1: no threads
+  int64_t together() const { return std::max({threads_.load(), static_cast<int64_t>(overlap_), int64_t{1}}); }
+
   // Frames to keep until somebody asks for them. Prefetch works on twice as many frames as it has threads; without it
   // there is one request at a time, and nothing is kept.
   int64_t unused_frames() const {
-    if (overlap_ < 2) return 0;
+    if (together() < 2) return 0;
     const int64_t most = (exchange_ || engine_->format() == AV_PIX_FMT_VULKAN ? int64_t{256} : int64_t{1024}) << 20;
     const int bytes = av_image_get_buffer_size(format(), engine_->width(), engine_->height(), 1);
-    return std::min(static_cast<int64_t>(overlap_) * 2, most / std::max(bytes, 1));
+    return std::min(together() * 2, most / std::max(bytes, 1));
   }
 
   // mvtools dropped the picture of a token and wants it again
@@ -587,6 +593,7 @@ class VideoStream {
   bool busy_ = false;                 // somebody has the engine
   std::multiset<int64_t> waiting_;    // frames asked for and not made yet
   size_t overlap_ = 0;                // most requests at a time so far
+  std::atomic<int64_t> threads_{1};   // of Prefetch
   lavfi::Plan plan_;                  // of the engine, after its last run
 };
 
