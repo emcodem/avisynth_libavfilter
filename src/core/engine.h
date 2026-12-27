@@ -89,6 +89,33 @@ struct Shape {
 };
 Shape shape_of(const std::string& graph, const std::function<AVBufferRef*()>& hw_device);
 
+struct Span {  // of an input: frames or samples
+  size_t clip;
+  bool video;
+  int64_t from, to;  // with both ends
+};
+
+// What an engine has and which input it will want next, for deciding things without the engine.
+struct Plan {
+  struct Input {
+    size_t clip;
+    bool video;
+    AVRational rate;
+    int64_t length;
+    int64_t ahead;  // how far the input was ahead of the output, in input frames or samples
+  };
+  AVRational rate{25, 1};         // of the output
+  int64_t first = 0, last = -1;  // output frames or samples that are kept
+  std::vector<Input> inputs;
+
+  // The input that the output from .. to probably adds to that of the output before it. A guess.
+  std::vector<Span> spans(int64_t from, int64_t to) const;
+  // The same for output frame n and the video inputs (clip, frame).
+  std::vector<std::pair<size_t, int64_t>> wanted(int64_t n) const;
+};
+
+// An input that has nothing yet can throw something that is not an Error: the graph stays as it is, and get() called again
+// goes on from there, without a difference in the output.
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -97,6 +124,7 @@ class Engine {
 
   Stats stats;                   // reset by whoever wants to know
   std::string settings() const;  // for the log
+  bool started_late() const { return started_late_; }  // the current graph did not start at 0
 
  protected:
   Engine(std::string graph, int output, std::vector<Clip> clips, const Options& opt);
@@ -105,6 +133,8 @@ class Engine {
   FramePtr pull(void* host);             // next piece of output; null: end
   void find_preroll();                   // sets late_start_ / back_
   int64_t length(AVRational rate, void* host);  // of the output, in units of 1/rate
+  std::vector<Span> missing(int64_t last, AVRational rate) const;  // input on the way to this output, as far as the rates tell
+  Plan plan(int64_t first, int64_t last, AVRational rate) const;
   // the time to start at for a wanted time; 0 when it has to be from the start
   AVRational start_for(int64_t wanted, AVRational rate) const;
 
@@ -139,26 +169,11 @@ class Engine {
   bool same_rates() const;
   void check_length_known() const;
 
+  bool hungry_ = false;  // the graph waits for input
   std::string desc_;
   int output_;
   std::vector<Clip> clips_;
   std::vector<Pad> pads_;
-};
-
-// What an engine has and which input frames it will want next, for deciding things without the engine.
-struct Plan {
-  struct Input {
-    size_t clip;
-    AVRational rate;
-    int64_t length;
-    int64_t ahead;  // how far the input was ahead of the output, in input frames
-  };
-  AVRational fps{25, 1};
-  int64_t first = 0, last = -1;  // output frames that are kept
-  std::vector<Input> inputs;
-
-  // The input frames that output frame n probably adds to those of frame n - 1 (clip, frame). A guess.
-  std::vector<std::pair<size_t, int64_t>> wanted(int64_t n) const;
 };
 
 class VideoEngine : public Engine {
@@ -174,13 +189,9 @@ class VideoEngine : public Engine {
   AVRational fps() const { return fps_; }
   int64_t frames() const { return frames_; }
   // Output frame n; valid until the next call. After the graph's end its last frame is repeated.
-  // An input that has no frame yet can throw something that is not an Error: the graph stays as it is, and get() called
-  // again goes on from there.
   const AVFrame* get(int64_t n, void* host);
-  bool started_late() const { return started_late_; }  // the current graph did not start at 0
-  // Input frames (clip, frame) the graph will want on the way to output frame n, as far as the frame rates tell.
-  std::vector<std::pair<size_t, int64_t>> missing(int64_t n) const;
-  Plan plan() const;
+  std::vector<Span> missing(int64_t n) const { return Engine::missing(n, fps_); }
+  Plan plan() const { return cache_.empty() ? Engine::plan(0, -1, fps_) : Engine::plan(cache_.front().n, cache_.back().n, fps_); }
   // So many frames more than the cache holds are kept as long as nobody has asked for the oldest: with several threads
   // the requests do not come in order.
   void keep_unused(int64_t frames) { keep_unused_ = frames; }
@@ -222,6 +233,12 @@ class AudioEngine : public Engine {
   int64_t samples() const { return samples_; }
   // Samples start .. start + count - 1; silence outside of the output.
   void get(void* dst, int64_t start, int64_t count, void* host);
+  // Calls use(frame) for the pieces of the graph's output that lie in this range, as far as they are kept.
+  void pieces(int64_t start, int64_t count, const std::function<void(const AVFrame&)>& use) const;
+  std::vector<Span> missing(int64_t last) const { return Engine::missing(last, {rate_, 1}); }
+  Plan plan() const { return blocks_.empty() ? Engine::plan(0, -1, {rate_, 1}) : Engine::plan(blocks_.front().at, next_ - 1, {rate_, 1}); }
+  // Requests can be so many samples out of order: that is no jump.
+  void expect_disorder(int64_t samples) { disorder_ = samples; }
 
  private:
   void set_sink_formats(AVFilterContext* sink) override;
@@ -240,6 +257,9 @@ class AudioEngine : public Engine {
   };
   std::deque<Block> blocks_;  // without gaps, the newest last
   int64_t next_ = 0;          // first sample of the next block
+  int64_t goal_ = 0;          // a graph that started late did so for this sample
+  int64_t must_reach_ = -1;   // up to here the graph has to run from the start: starting late did not give this sample
+  int64_t disorder_ = 0;
 };
 
 }  // namespace lavfi
