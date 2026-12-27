@@ -1,10 +1,10 @@
-"""Compares the plugin under VapourSynth with ffmpeg.exe, frame by frame (MD5).
+"""Compares the plugin under VapourSynth with ffmpeg.exe, frame by frame (MD5), sound sample by sample.
 
   <python with vapoursynth> tests/vs_tests.py [--plugin path/to/avslavfi.dll] [name part ...]
 
 The reference is the FFmpeg the plugin was built with (deps/ffmpeg-src/bin).
 """
-import argparse, gc, hashlib, os, pathlib, random, subprocess, sys, threading, time
+import argparse, gc, hashlib, os, pathlib, random, re, subprocess, sys, threading, time
 import vapoursynth as vs
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -25,7 +25,7 @@ def md5s(clip):
     return [md5(f) for f in clip.frames(close=False)]
 
 
-def asked(clip, numbers, at_a_time):
+def asked(clip, numbers, at_a_time, md5=md5):
     """frames in this order, so many requests under way; {number: md5}"""
     out, errors, room, lock = {}, [], threading.Semaphore(at_a_time), threading.Lock()
 
@@ -180,6 +180,280 @@ def deint(top, graph):
     c = interlaced(top)
     got, tff, bff = (md5s(core.lavfi.Filter(c, graph + p)) for p in ("=1", "=1:parity=tff", "=1:parity=bff"))
     return "nothing to compare" if tff == bff else None if got == (tff if top else bff) else "wrong field order"
+
+
+# ---- sound
+
+SWEEP = "aevalsrc=exprs='0.5*sin(300*t*t)|0.4*sin(2000*t)*gt(mod(t\\,1)\\,0.5)':s=48000:c=stereo:d={d}"
+TONES = "|".join(f"0.{i + 2}*sin({700 * (i + 1)}*t)" for i in range(8))
+SIX = "aevalsrc=exprs='" + "|".join(TONES.split("|")[:6]) + "':s=48000:c={c}:d={d}"
+RAW = {"s16": "s16le", "s32": "s32le", "flt": "f32le"}
+
+
+def tone(graph=SWEEP, fmt="flt", d=3, **k):
+    return graph.format(d=d, **k) + f",aformat=sample_fmts={fmt}"
+
+
+def packed(f):
+    """a sound frame as bytes, interleaved"""
+    data = [memoryview(c).tobytes() for c in f]
+    size, out = f.bytes_per_sample, bytearray(sum(map(len, data)))
+    for c, x in enumerate(data):
+        for b in range(size):
+            out[c * size + b::len(data) * size] = x[b::size]
+    return bytes(out)
+
+
+def heard(node):
+    return b"".join(packed(f) for f in node.frames(close=False))
+
+
+def ref_sound(graph, fmt="flt"):
+    """graph: with its sources; the first output without a label"""
+    p = subprocess.run([REF, "-v", "error", "-filter_complex", graph, "-c:a", "pcm_" + RAW[fmt], "-f", RAW[fmt], "-"],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    if p.returncode:
+        raise RuntimeError("reference: " + p.stderr.decode(errors="replace"))
+    return p.stdout
+
+
+def alike(got, want):
+    if got != want:
+        d = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+        return f"{len(got)} bytes, expected {len(want)}; first difference at byte {d}"
+    return None if any(got) else "silence"
+
+
+def play(graph, fmt="flt", out=None, src=SWEEP, inputs=1, d=3, cut=None, **args):
+    """Filter on sound against ffmpeg.exe; cut: samples of stereo that count, the plugin keeps the length of the input"""
+    a = [core.lavfi.Source(tone(src, fmt, d + i), duration=float(d + i)) for i in range(inputs)]
+    c = core.lavfi.Filter(audio=a, graph=graph, **args)
+    want = ref_sound("".join(f"{tone(src, fmt, d + i)}[{i}:a];" for i in range(inputs)) +
+                     (graph if inputs > 1 else "[0:a]" + graph), out or fmt)
+    size = c.bytes_per_sample * c.num_channels
+    if cut:
+        want = want[:cut * size].ljust(cut * size, b"\0")
+    kind = {"s16": (vs.INTEGER, 16), "s32": (vs.INTEGER, 32), "flt": (vs.FLOAT, 32)}[out or fmt]
+    if (c.sample_type, c.bits_per_sample) != kind or c.num_samples * size != len(want):
+        return f"wrong format or length: {c}, expected {len(want) // size} samples"
+    return alike(heard(c), want)
+
+
+def source_sound(graph, fmt, duration, layout):
+    c = core.lavfi.Source(graph, duration=duration)
+    if [int(x) for x in c.channels] != layout:
+        return f"channels {c.channels}"
+    return alike(heard(c), ref_sound(graph, fmt))
+
+
+def sound_jumps(make):
+    want = [packed(f) for f in make().frames(close=False)]
+    rnd, n = random.Random(1), len(want)
+    for name, order, many in (
+            ("one at a time", [rnd.randrange(n) for _ in range(30)], 1),
+            ("two places by turns", [p for i in range(30) for p in (5 + i, n - 40 + i)], 8),
+            ("scattered", [rnd.randrange(n) for _ in range(80)], 24),
+            ("shuffled", rnd.sample(range(n), n), 24),
+            ("backwards", range(n - 1, n - 60, -1), 24),
+            ("the end", range(n - 3, n), 3)):
+        got = asked(make(), order, many, packed)
+        bad = [i for i in got if got[i] != want[i]]
+        if bad:
+            return f"{name}: {len(bad)} of {len(got)} frames differ, e.g. {bad[:5]}"
+    return None if any(map(any, want)) else "silence"
+
+
+def with_threads(n, test):
+    before, core.num_threads = core.num_threads, n
+    try:
+        return test()
+    finally:
+        core.num_threads = before
+
+
+def filter_jumps(graph, inputs=1, seconds=30, **args):
+    a = core.std.BlankAudio(samplerate=48000, length=seconds * 48000 - 1000, bits=32, sampletype=vs.FLOAT, waveform="sine", amplitude=0.5, frequency=441.37)
+    return sound_jumps(lambda: core.lavfi.Filter(audio=[a] * inputs, graph=graph, **args))
+
+
+def bits(b):
+    """17 to 31 bit arrive unchanged, as the top of 32"""
+    a = core.std.BlankAudio(bits=b, length=9000, sampletype=vs.INTEGER, waveform="sine", amplitude=0.5, frequency=440)
+    c = core.lavfi.Filter(audio=a, graph="anull")
+    return f"{c.bits_per_sample} bit" if c.bits_per_sample != 32 else alike(heard(c), heard(a))
+
+
+def both():
+    r = core.lavfi.Filter(src(), "[0:v]hflip[v];[0:a]volume=0.5[a]", audio=core.lavfi.Source(tone(d=2.4), duration=2.4))
+    if sorted(r) != ["audio", "clip"]:
+        return f"expected clip and audio: {r}"
+    return equal(md5s(r["clip"]), ref("hflip")) or alike(heard(r["audio"]), ref_sound(tone(d=2.4) + ",volume=0.5"))
+
+
+def both_vulkan():
+    r = core.lavfi.FilterVk(src(), "[0:v]hflip_vulkan,hwdownload,format=yuv420p[v];[0:a]volume=0.5[a]", audio=core.lavfi.Source(tone(d=2.4), duration=2.4))
+    return equal(md5s(r["clip"]), ref("hflip")) or alike(heard(r["audio"]), ref_sound(tone(d=2.4) + ",volume=0.5"))
+
+
+def both_source():
+    r = core.lavfi.Source("testsrc2=s=320x240:r=25[v];sine=r=48000[a]", frames=50)
+    return None if (r["clip"].num_frames, r["audio"].num_samples) == (50, 96000) else str(r)
+
+
+def two_sounds():
+    r = core.lavfi.Filter(audio=core.lavfi.Source(tone(), duration=3.0), graph="asplit[a][b];[a]volume=0.5[c];[b]volume=0.25[d]")
+    if not isinstance(r, list) or len(r) != 2:
+        return f"expected two nodes: {r}"
+    return alike(heard(r[0]), ref_sound(tone() + ",volume=0.5")) or alike(heard(r[1]), ref_sound(tone() + ",volume=0.25"))
+
+
+def picture_of(graph, d=6.0):
+    """sound in, picture out"""
+    make = lambda: core.lavfi.Filter(audio=core.lavfi.Source(tone(d=d), duration=d), graph=graph)
+    return equal(md5s(make()), lines(["-filter_complex", f"{tone(d=d)},{graph}[o]", "-map", "[o]", "-fps_mode", "passthrough"]), 3) or \
+        jumps(graph, make=make)
+
+
+def short_end():
+    """the last frame has the rest"""
+    for n in (1, 3071, 3072, 3073, 10000):
+        c = core.lavfi.Filter(audio=core.std.BlankAudio(length=n, sampletype=vs.FLOAT, bits=32, waveform="sine"), graph="volume=0.5")
+        sizes = [len(f[0]) for f in c.frames(close=False)]
+        if c.num_samples != n or sizes != [3072] * (n // 3072) + [n % 3072] * (n % 3072 > 0):
+            return f"{n} samples: {c.num_samples} in {sizes}"
+
+
+def bad_sound():
+    """an error in an input frame comes out as an error, and the filter works on"""
+    quiet, loud = (core.std.BlankAudio(length=3072 * 40, waveform="sine", amplitude=x) for x in (0.01, 0.9))
+    good = core.std.AudioSplice([quiet, loud, quiet])
+    for g, preroll in ("volume=0.5", 0), ("highpass=f=200", -1):
+        c, want = (core.lavfi.Filter(audio=core.std.AudioGain(good, [x], overflow_error=1), graph=g, preroll=preroll) for x in (2.0, 1.0))
+        c.get_frame(3)
+        e = error(lambda: c.get_frame(50), "clipping")
+        if e or c.get_frame(20)[0].tolist() == want.get_frame(20)[0].tolist() or not any(packed(c.get_frame(20))):
+            return e or "wrong samples after the error"
+        if not preroll and not any(packed(c.get_frame(100))):
+            return "nothing after the broken part"
+
+
+def sound_log():
+    """a run with many threads never starts the graph again"""
+    p = ROOT / "tests/out/vs_sound.log"
+    p.parent.mkdir(exist_ok=True)
+    p.unlink(missing_ok=True)
+    n = 0
+    for g in ("highpass=f=200", "volume=0.5"):
+        c = core.lavfi.Filter(audio=core.lavfi.Source(tone(d=60), duration=60.0), graph=g, log=str(p))
+        n += c.num_frames
+        heard(c)
+    del c
+    import log_summary
+    gc.collect()  # the file is complete when the filters are gone
+    for _ in range(50):
+        rows = [r for x in log_summary.read(p)[1].values() for r in x]
+        if len(rows) >= n:
+            break
+        time.sleep(0.1)
+    opens = sum(r["opens"] for r in rows)
+    return None if len(rows) == n and not opens else f"{len(rows)} requests of {n}, {opens} restarts"
+
+
+def wide(layout, count):
+    c = core.lavfi.Source(f"anoisesrc=seed=1:r=48000,pan={layout}|" + "|".join(f"c{i}={(i + 1) / 32}*c0" for i in range(count)), duration=0.5)
+    str(c), heard(c)
+    return None if c.num_channels == count else str(c)
+
+
+SOUND_TESTS = {
+    "a_sine": lambda: source_sound("sine=f=440:r=48000:d=3", "s16", 3.0, [2]),
+    "a_noise": lambda: source_sound("anoisesrc=seed=7:r=44100:d=3,aformat=sample_fmts=flt", "flt", 3.0, [2]),
+    "a_stereo": lambda: source_sound(tone(), "flt", 3.0, [0, 1]),
+    "a_51": lambda: source_sound(tone(SIX, c="5.1"), "flt", 3.0, [0, 1, 2, 3, 4, 5]),
+    "a_51_side": lambda: source_sound(tone(SIX, c="5.1(side)"), "flt", 3.0, [0, 1, 2, 3, 9, 10]),
+    "a_51_through": lambda: play("volume=0.5", src=SIX.replace("{c}", "5.1(side)")),
+    "a_51_swap": lambda: play("channelmap=5|4|3|2|1|0:5.1", src=SIX.replace("{c}", "5.1")),
+    "a_channels_24": lambda: wide("22.2", 24),
+    "a_channels_unnamed": lambda: wide("11C", 11),
+    "a_error_channels": lambda: error(lambda: wide("26C", 26), "at most 25"),
+    **{f"a_volume_{f}": lambda f=f: play("volume=0.5" + ":precision=fixed" * (f != "flt"), f) for f in RAW},
+    **{f"a_{b}bit": lambda b=b: bits(b) for b in (17, 20, 24, 31, 32)},
+    "a_8bit_out": lambda: play("aformat=sample_fmts=u8", out="s16"),
+    "a_to_double": lambda: play("aformat=sample_fmts=dbl,volume=0.3:precision=double", "s16", "flt"),
+    "a_afade": lambda: play("afade=t=in:d=1,afade=t=out:st=2:d=1"),
+    "a_chain": lambda: play("equalizer=f=1000:g=6:w=1,acompressor,alimiter"),
+    "a_loudnorm": lambda: play("loudnorm=I=-23,aresample=48000", d=10, cut=480000),
+    "a_atempo": lambda: play("atempo=2", count=True),
+    "a_resample": lambda: play("aresample=44100", cut=3 * 44100),
+    "a_atrim": lambda: play("atrim=start=1:end=2", duration=1.0),
+    "a_pan_mono": lambda: play("pan=mono|c0=0.5*c0+0.5*c1"),
+    "a_amix": lambda: play("[0:a][1:a]amix", inputs=2, count=True),
+    "a_amerge": lambda: play("[0:a][1:a]amerge,pan=stereo|c0=c0|c1=c3", inputs=2, count=True),
+    "a_same_twice": lambda: alike(heard(core.lavfi.Filter(audio=core.lavfi.Source(tone(), duration=3.0), graph="[0:a][0:a]amerge,pan=stereo|c0=c0|c1=c3")),
+                                  ref_sound(tone())),
+    "a_reverse": lambda: play("areverse"),
+    "a_two_outputs": two_sounds,
+    "a_short_end": short_end,
+    "a_error_in": bad_sound,
+    "a_log": sound_log,
+    "a_measured": lambda: props(core.lavfi.Filter(audio=core.lavfi.Source(tone(), duration=3.0), graph="aphasemeter=video=0"),
+                                lambda p: "lavfi_aphasemeter_phase" in p, 3),
+    "a_between_vs": lambda: alike(heard(core.lavfi.Filter(audio=core.std.AudioTrim(core.lavfi.Source(tone(), duration=3.0), first=1000), graph="volume=0.5")),
+                                  ref_sound(tone() + ",atrim=start_sample=1000,volume=0.5")),
+    **{f"a_jumps_{k}_{t}": lambda g=g, i=i, t=t, d=d: with_threads(t, lambda: filter_jumps(g, i, d)) for t in (24, 3) for k, g, i, d in (
+        ("volume", "volume=0.5", 1, 30), ("highpass", "highpass=f=200", 1, 30), ("loudnorm", "loudnorm=I=-23,aresample=48000", 1, 12),
+        ("two", "[0:a]volume=0.4[a];[a][1:a]amerge,pan=stereo|c0=c0|c1=c3", 2, 30))},
+    **{f"a_jumps_preroll_{t}": lambda t=t: with_threads(t, lambda: filter_jumps("[0:a]volume=0.4[a];[a][1:a]amerge,pan=stereo|c0=c0|c1=c3", 2, preroll=0))
+       for t in (24, 3)},
+    "a_jumps_count": lambda: filter_jumps("atempo=1.5", count=True),
+    "a_jumps_source": lambda: sound_jumps(lambda: core.lavfi.Source(tone(d=15), duration=15.0)),
+    "av_both": both,
+    "av_both_source": both_source,
+    "av_showwaves": lambda: picture_of("showwaves=s=320x240:r=25,format=yuv420p"),
+    "av_showvolume": lambda: picture_of("showvolume=r=25,format=yuv444p"),
+    "av_picture_only": lambda: equal(md5s(core.lavfi.Filter(src(), "[0:v]hflip", audio=core.std.BlankAudio())), ref("hflip")),
+    "av_positional": lambda: equal(md5s(src().lavfi.Filter("hflip")), ref("hflip")) or equal(md5s(core.lavfi.Filter(src(), "hflip", 3, N)), ref("hflip")),
+    "av_frames": lambda: None if (c := core.lavfi.Filter(src(), "[0:a]volume=2", frames=10, audio=core.std.BlankAudio(samplerate=48000, length=480000))).num_samples == 19200 else str(c),
+    "av_signature": lambda: None if [*__import__("inspect").signature(core.lavfi.Filter).parameters][:2] == ["clips", "graph"] else "signature",
+    "av_error_graph": lambda: error(lambda: core.lavfi.Filter(src()), "graph is missing"),
+    "a_error_length": lambda: error(lambda: core.lavfi.Source("sine"), "needs its length"),
+    "a_error_frames": lambda: error(lambda: core.lavfi.Source("sine", frames=50), "duration=seconds"),
+    "a_error_atempo": lambda: error(lambda: core.lavfi.Filter(audio=core.std.BlankAudio(), graph="atempo=2"), "length is not known"),
+    "a_error_none": lambda: error(lambda: core.lavfi.Filter(src(), "volume=2"), "clips with audio"),
+    "a_error_label": lambda: error(lambda: core.lavfi.Filter(src(), "[0:a]volume=2"), "has no audio"),
+    "a_error_no_input": lambda: error(lambda: core.lavfi.Filter(graph="volume=2"), "more than there are clips"),
+    "burst_err_channels": lambda: error(lambda: core.lavfi.DecodeFromPCM(core.std.BlankAudio(channels=[2])), "must have the 2 channels"),
+    "burst_err_float": lambda: error(lambda: core.lavfi.DecodeFromPCM(core.std.BlankAudio(sampletype=vs.FLOAT, bits=32)), "unchanged 16, 24 or 32 bit"),
+    "burst_err_count": lambda: error(lambda: core.lavfi.DecodeFromPCM(core.std.BlankAudio(), channels=26), "1 to 25"),
+    "burst_default": lambda: None if [int(x) for x in core.lavfi.DecodeFromPCM(core.std.BlankAudio()).channels] == [0, 1, 2, 3, 4, 5, 9, 10] else "channels",
+}
+
+
+def burst_tests():
+    """those of run_tests.py, with their scripts turned into calls"""
+    try:
+        import numpy as np
+        import bursts
+    except ImportError:
+        print("SKIPPED: the tests of DecodeFromPCM with data, they need numpy")
+        return {}
+
+    class Bursts(bursts.Tests):
+        def node(self, script):
+            graph, duration, channels = re.fullmatch(r'LavfiSource\("(.*)", duration=([\d.]+)\)\.LavfiDecodeFromPCM\(channels=(\d+)\)', script).groups()
+            return core.lavfi.DecodeFromPCM(core.lavfi.Source(graph, duration=float(duration)), channels=int(channels))
+
+        def decode(self, name, script, channels):
+            return np.frombuffer(heard(self.node(script)), "<f4").reshape(-1, channels)
+
+        def jumps(self, name, threads):
+            script = self.mix(name)[1]
+            return with_threads(threads, lambda: sound_jumps(lambda: self.node(script)))
+
+    (ROOT / "tests/out").mkdir(exist_ok=True)
+    b = Bursts(ROOT / "tests/out", REF, None, None, None)
+    cases = {k: lambda k=k, t=t: t("vs_" + k) for k, t in b.cases().items() if "err" not in k and k != "burst_jumps"}
+    return {**cases, **{f"burst_jumps_{t}": lambda t=t: b.jumps(f"vs_jumps_{t}", t) for t in (24, 3)}}
 
 
 # ---- FilterVk, SourceVk
@@ -369,7 +643,6 @@ TESTS = {
     "error_graph": lambda: error(lambda: core.lavfi.Filter(src(), "nosuchfilter"), "nosuchfilter"),
     "error_length": lambda: error(lambda: core.lavfi.Source("testsrc2"), "needs its length"),
     "error_unused": lambda: error(lambda: core.lavfi.Filter([src(), src()], "hflip"), "does not use clip 1"),
-    "error_sound": lambda: error(lambda: core.lavfi.Source("sine", duration=1.0), "only pictures"),
     "error_two_lengths": lambda: error(lambda: core.lavfi.Filter(src(), "hflip", frames=3, count=True), "only one of"),
     "error_float_yuv": lambda: error(lambda: core.lavfi.Filter(blank(format=vs.YUV444PS), "hflip"), "no counterpart"),
     "error_input": bad_input,
@@ -395,6 +668,7 @@ TESTS = {
     # FilterVk without GPU frames of VapourSynth: works in every version (with a Vulkan driver)
     "vkcpu_download": lambda: equal(md5s(core.lavfi.FilterVk(src(), "hflip_vulkan,hwdownload,format=yuv420p")), ref("hflip")),
     "vkcpu_source": lambda: equal(md5s(core.lavfi.SourceVk(pattern("yuv420p") + ",hwupload,hflip_vulkan,hwdownload,format=yuv420p", frames=N)), ref("hflip")),
+    "vkcpu_sound": both_vulkan,
     "vkcpu_error_filter": lambda: error(lambda: core.lavfi.FilterVk(src(), "hflip"), "a filter in the graph that does not work on Vulkan frames"),
     "vkcpu_error_plain": lambda: error(lambda: core.lavfi.Filter(src(), "hflip_vulkan"), "use FilterVk"),
     "version": lambda: None if "avslavfi" in (v := core.lavfi.Version()) else v,
@@ -409,6 +683,8 @@ if __name__ == "__main__":
     core.std.LoadPlugin(a.plugin)
     if a.threads:
         core.num_threads = a.threads
+    TESTS.update(SOUND_TESTS)
+    TESTS.update(burst_tests())
     if on_gpu():
         TESTS.update(VK_TESTS)
     else:
