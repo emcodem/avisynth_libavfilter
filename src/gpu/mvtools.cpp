@@ -97,6 +97,7 @@ class Exchange : public TokenExchange {
     bool can = false;
     for (uint32_t i = 0; i < d.extension_count; ++i) can = can || !std::strcmp(d.extensions[i], VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     if (!can) throw Error("cannot share GPU frames with mvtools: its Vulkan device does not import memory");
+    if (!dev_->GetMemoryWin32HandleKHR) throw Error("cannot share GPU frames with mvtools: FFmpeg's Vulkan device does not export memory");
     theirs_.dev = static_cast<VkDevice>(d.device);
     theirs_.family = d.queue_family;
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(d.get_instance_proc_addr);
