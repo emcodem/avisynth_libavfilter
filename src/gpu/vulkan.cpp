@@ -27,6 +27,26 @@ void check(const char* what, VkResult r) {
   if (r != VK_SUCCESS) throw Error(std::string("Vulkan: ") + what + " failed (VkResult " + std::to_string(r) + ")");
 }
 
+// ---- one submission at a time
+//
+// Where the device has VK_KHR_internally_synchronized_queues, FFmpeg hands work to a queue from several threads at once and
+// leaves the locking to the driver. NVIDIA's (616.92) loses the device then, for every program on the GPU, when many filters
+// are made and dropped meanwhile. FFmpeg still calls lock_queue around each submission: so there is a real lock again.
+
+namespace {
+
+constexpr VkDeviceQueueCreateFlags kDriverLocks = 4;  // VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
+
+std::mutex submitting;
+
+void lock_submissions(AVVulkanDeviceContext* vk) {
+  if (!(vk->queue_flags & kDriverLocks)) return;  // (FFmpeg locks)
+  vk->lock_queue = [](AVHWDeviceContext*, uint32_t, uint32_t) { submitting.lock(); };
+  vk->unlock_queue = [](AVHWDeviceContext*, uint32_t, uint32_t) { submitting.unlock(); };
+}
+
+}  // namespace
+
 // ---- the device
 
 Device::Device(const char* which) {
@@ -35,6 +55,7 @@ Device::Device(const char* which) {
   dev_.reset(d);
   ctx = reinterpret_cast<AVHWDeviceContext*>(d->data);
   vk = static_cast<AVVulkanDeviceContext*>(ctx->hwctx);
+  lock_submissions(vk);
   const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(vk->get_proc_addr(vk->inst, "vkGetDeviceProcAddr"));
 #define F(n) n = reinterpret_cast<PFN_vk##n>(gdpa(vk->act_dev, "vk" #n));
   LAVFI_VK_FUNCTIONS(F)
