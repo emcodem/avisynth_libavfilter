@@ -249,6 +249,82 @@ CASES = {
 }
 
 
+# ---- fields, compared with AviSynth's own filters
+def clip_state(name, script):
+    """the pictures, and per frame: number, field-based, parity"""
+    f = OUT / f"{name}.txt"
+    f.unlink(missing_ok=True)
+    rc, got, err = avs(name, f'{script}\nglobal k = last\nWriteFile("{f}", """String(current_frame) + " " + '
+                             'String(k.IsFieldBased()) + " " + String(k.GetParity(current_frame))""")')
+    if rc or not got:
+        raise RuntimeError(err)
+    return got, set(f.read_text().split("\n")) - {""}
+
+
+def like_avs(name, script, reference):
+    (got, state), (want, want_state) = clip_state(name, script), clip_state(name + "_ref", reference)
+    if got != want:
+        d = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+        return f"{len(got)} frames, expected {len(want)}; first difference: {d}"
+    return None if state == want_state else f"frames that differ in state: {sorted(state ^ want_state)[:6]}"
+
+
+def interlaced(order, prop):
+    """25i, made of the fields of 50 moving pictures a second"""
+    return src("yuv420p").replace("r=25", "r=50") + f".Assume{order}().SeparateFields().SelectEvery(4, 0, 3).Weave()" + prop
+
+
+def deint(name, order, graph, prop, call="Lavfi", tail=""):
+    """the field order arrives: same pictures as with the order given by hand, and not those of the other order"""
+    clip = interlaced(order, prop)
+    rc, got, err = avs(name, f'{clip}.{call}("{graph}=1{tail}")')
+    (_, tff, e1), (_, bff, e2) = (avs(f"{name}_{o}", f'{clip}.{call}("{graph}=1:parity={o}{tail}")') for o in ("tff", "bff"))
+    if not got or tff == bff:
+        return f"nothing to compare: {err}{e1}{e2}"
+    return None if got == (tff if order == "TFF" else bff) else "wrong field order" if got in (tff, bff) else "other pictures"
+
+
+NO_PROP = '.propDelete("_FieldBased")'
+FB = 'String(propGetInt("_FieldBased")) + String(GetParity(current_frame))'
+for o in ("TFF", "BFF"):
+    CASES.update({
+        # LavfiSource sets _FieldBased=0, as most sources do
+        **{f"field_separate_{o.lower()}{k}": (lambda n, c=src("yuv420p") + p + f".Assume{o}()": like_avs(
+            n, c + '.Lavfi("separatefields")', c + ".SeparateFields()")) for k, p in (("", ""), ("_noprop", NO_PROP))},
+        f"field_separate_weave_{o.lower()}": lambda n, c=interlaced(o, ""): like_avs(n, c + '.Lavfi("separatefields").Weave()', c),
+        f"field_null_{o.lower()}": lambda n, c=interlaced(o, "") + ".SeparateFields()": like_avs(n, c + '.Lavfi("null")', c),
+        **{f"field_{g}_{o.lower()}{k}": (lambda n, o=o, g=g, p=p: deint(n, o, g, p))
+           for g in ("yadif", "bwdif") for k, p in (("_noprop", NO_PROP), ("_prop", f'.propSet("_FieldBased", {1 + (o == "TFF")})'))},
+        f"field_vk_bwdif_{o.lower()}": lambda n, o=o: deint(n, o, "bwdif_vulkan", NO_PROP, "LavfiVk", ",hwdownload,format=yuv420p"),
+    })
+CASES.update({
+    # FFmpeg's weave does not look at the frames: bottom field first only by its option
+    **{f"field_{g}_{o.lower()}": (lambda n, c=interlaced(o, "") + ".SeparateFields()", g=g, a=a, w=w: like_avs(
+        n, f'{c}.Lavfi("{g}{a}").Trim(0, 25)', f"{c}.{w}().Trim(0, 25)"))
+       for g, w in (("weave", "Weave"), ("doubleweave", "DoubleWeave")) for o, a in (("TFF", ""), ("BFF", "=first_field=bottom"))},
+    "field_setfield_bff": lambda n: prop(n, src("yuv420p") + '.AssumeTFF().Lavfi("setfield=bff")', FB, lambda l: set(l) == {"1false"}),
+    "field_setfield_tff": lambda n: prop(n, src("yuv420p") + '.AssumeBFF().Lavfi("setfield=tff")', FB, lambda l: set(l) == {"2true"}),
+    "field_setfield_next": lambda n: like_avs(n, src("yuv420p") + '.AssumeTFF().Lavfi("setfield=bff").SeparateFields()',
+                                              src("yuv420p") + ".AssumeBFF().SeparateFields()"),
+    "field_source": lambda n: prop(n, 'LavfiSource("testsrc2=s=320x240:r=25,format=yuv420p,setfield=tff", frames=20)', FB,
+                                   lambda l: set(l) == {"2true"}),
+    "field_source_separate": lambda n: like_avs(
+        n, src("yuv420p").replace("yuv420p", "yuv420p,setfield=tff,separatefields").replace(f"frames={N}", f"frames={2 * N}"),
+        src("yuv420p") + ".AssumeTFF().SeparateFields()"),
+    # one output of single fields, one of frames
+    **{f"field_outputs{i}": (lambda n, i=i, w=w: like_avs(
+        n, f'{src("yuv420p")}.AssumeTFF()\nLavfi("split[a][b];[a]separatefields[c];[b]hflip[d]")[{i}]',
+        src("yuv420p") + ".AssumeTFF()" + w)) for i, w in ((0, ".SeparateFields()"), (1, ".FlipHorizontal()"))},
+    # the property says progressive: the parity does not make it interlaced
+    "field_progressive": lambda n: like_avs(n, src("yuv422p") + '.AssumeTFF().Lavfi("fieldorder=bff")', src("yuv422p") + ".AssumeTFF()")
+    or prop(n, src("yuv420p") + '.AssumeTFF().Lavfi("null")', FB, lambda l: set(l) == {"0true"}),
+    "field_interlaced": lambda n: prop(n, src("yuv420p") + NO_PROP + '.AssumeTFF().Lavfi("null")', FB, lambda l: set(l) == {"2true"})
+    or prop(n, src("yuv420p") + NO_PROP + '.AssumeBFF().Lavfi("null")', FB, lambda l: set(l) == {"1false"}),
+    "field_no_parity": lambda n: prop(n, src("yuv420p") + NO_PROP + '.Lavfi("null")', FB, lambda l: set(l) == {"0false"}),
+    "field_pf": lambda n: threaded(n, interlaced("BFF", NO_PROP) + '.Lavfi("separatefields").Weave().Lavfi("yadif=1")'),
+})
+
+
 # ---- audio. Test sound: 10 s, a sweep on the left, a tone with steps on the right
 SOUND = "aevalsrc=exprs='0.5*sin(300*t*t)|0.4*sin(2000*t)*gt(mod(t\\,1)\\,0.5)':s=48000:c=stereo:d=10"
 AV = (f'a = LavfiSource("{SOUND},aformat=sample_fmts=flt", duration=10)\n'

@@ -1,7 +1,7 @@
-# avslavfi: FFmpeg filter graphs in AviSynth+
+# avslavfi: FFmpeg filter graphs in AviSynth+ and VapourSynth
 
 Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
-that share their frames on the GPU with mvtools. Planned: VapourSynth.
+that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin, for video.
 
 ```
 LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
@@ -57,6 +57,16 @@ format the graph ends with, converted to the nearest AviSynth+ format if there i
 counts for the whole clip). The other properties of the source frame are kept. What filters measure comes out as
 string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 
+**Interlaced video.** `_FieldBased` 1 (bottom field first) or 2 (top field first) counts first. A clip without the
+property is interlaced if it has a parity (`AssumeTFF()`, `AssumeBFF()`). With `_FieldBased=0`, which most sources set
+for frames not marked as interlaced, the frames stay progressive: `separatefields` follows the parity, but `yadif` and
+`bwdif` assume top field first and `fieldorder` does nothing. For such clips set the property:
+`propSet("_FieldBased", 1)`.
+
+After `separatefields` the clip is field-based, after `weave` or a deinterlacer frame-based; `GetParity` follows filters like
+`setfield`. FFmpeg's `weave` puts the first field on top whatever the clip says: for bottom field first write
+`weave=first_field=bottom`.
+
 **Audio** goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
 speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
 unless `aresample=48000` follows it.
@@ -104,6 +114,32 @@ frames, or normal ones if the graph ends with `hwdownload,format=...`.
 - `cache` is 6 frames here. mvtools keeps the token frames in its own cache; what it drops is made again.
 - FFmpeg N-130772: `gblur_vulkan` gives a wrong picture now and then when the GPU is busy, and with gray always, in
   ffmpeg.exe too. `avgblur_vulkan` does not show this.
+
+## VapourSynth
+
+```
+core.std.LoadPlugin(r"...\avslavfi.dll")
+
+core.lavfi.Source("testsrc2=s=1920x1080:r=25", frames=500)
+core.lavfi.Filter(clip, "hqdn3d,unsharp")
+core.lavfi.Filter([a, b], "[0:v][1:v]overlay=10:20")
+c, d = core.lavfi.Filter(clip, "split[a][b];[a]hflip[c];[b]vflip[d]")
+```
+
+Tested with R81 and R82. Arguments, seeking and length are as described above; `Filter` is `Lavfi`, `Source` is `LavfiSource`,
+`Version` is `LavfiVersion`.
+
+- No sound yet: a graph with a sound input or output gives an error.
+- No GPU frames: Vulkan filters work between `hwupload` and `hwdownload,format=...`.
+- Formats: Gray, YUV (4:2:0, 4:2:2, 4:4:4, with 8 bit also 4:1:1, 4:1:0, 4:4:0) and RGB with 8 to 16 bit, Gray and RGB in 32 bit
+  float. Not float YUV, nor half float. Alpha is dropped.
+- Clips have to keep one format and size.
+- Fields: `_FieldBased` and `_Field` go in and out, as with `std.SeparateFields`. `weave` needs `first_field=bottom` for
+  bottom field first here too.
+- Every filter runs at the same time as those before and after it, so four filters in four `Filter` calls are faster than in
+  one graph.
+
+`<python with VapourSynth> tests\vs_tests.py` compares it with ffmpeg.exe.
 
 ## Build and test
 

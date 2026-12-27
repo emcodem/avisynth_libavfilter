@@ -1,37 +1,18 @@
 # To do
 
-## Interlacing: field order and field state are wrong in some cases
+## Interlacing: what is left
 
-Found 2026-12-25. `python tests\field_order.py` compares with AviSynth's own filters, `tests\field_state.py` (run in
-`tests\out`) prints the state of clip and frames.
+`python tests\field_order.py` compares with AviSynth's own filters, `tests\field_state.py` (run in `tests\out`) prints
+the state of clip and frames. Tests: `field_*`.
 
-| Case | Now |
-|---|---|
-| `AssumeTFF().Lavfi("separatefields")` | fields in swapped order |
-| `AssumeBFF().SeparateFields().Lavfi("weave")` | wrong pictures (TFF is right) |
-| after `separatefields` | clip is frame-based: AviSynth's `Weave()` stops with an error |
-| after `weave` | clip is still field-based |
-| after `setfield=bff` | `_FieldBased` is right, `GetParity` is still that of the input |
-| `yadif`, `bwdif` on BFF clips without `_FieldBased=1` | probably deinterlaced as TFF (not checked with pictures) |
-
-Causes, in `src/avs/plugin.cpp`:
-
-- In (`describe`): only `_FieldBased` counts. `AssumeTFF()` / `AssumeBFF()` do not set it, and `IsParityKnown()` is false
-  for every frame-based clip, so the fallback to `GetParity` never runs there.
-- Out: `VideoInfo` and `GetParity` come from the source clip, not from the graph. FFmpeg marks the output of
-  `separatefields` as progressive: it has to be recognised by the filter's name.
-
-Plan:
-
-1. `_FieldBased` 1 or 2 counts first. If it is 0 or missing, a clip with parity TFF goes in as TFF. BFF cannot be told
-   from "never set": such clips go in as progressive, bottom field first; yadif and bwdif still need the property.
-   Drawback: a progressive clip marked with `AssumeTFF()` then counts as interlaced.
-2. Separated fields go in as top or bottom field, so that `weave` gets the order right.
-3. After `separatefields` the clip is field-based with the right parity; after `weave` or a deinterlacer frame-based.
-4. `GetParity` follows what the graph reports.
-5. Every case of the table becomes a test in `tests\run_tests.py`.
-
-Until then: `propSet("_FieldBased", 2)` for TFF, 1 for BFF, in front of `Lavfi`.
+- `AssumeBFF().SeparateFields().Lavfi("weave")` (VapourSynth: the same) gives wrong pictures. FFmpeg's `weave` and `doubleweave` do not look at the
+  frames, only at their option: `weave=first_field=bottom` is right. The plugin does not change the user's graph.
+- `AssumeBFF()` on a clip with `_FieldBased=0`: `yadif`, `bwdif` take it as TFF, they need `_FieldBased=1`. FFMS2 and
+  BestSource mark every clip that is not TFF as BFF, progressive ones too, so the plugin cannot tell what the user meant.
+- `GetParity` comes from frame 0 of the graph: wrong for later frames if the graph changes the order on the way, or drops
+  single fields (`separatefields,select=...`), and for every second frame of `tinterlace=interlacex2`.
+- `doubleweave`: FFmpeg reports the same field order for every frame, so `_FieldBased` is wrong for every second one
+  (`GetParity` is right).
 
 ## Not tested yet
 
@@ -65,6 +46,15 @@ Windows only so far. To do:
 - Finding the mvtools library (`src/gpu/mvtools_gpu.cpp`): `dlopen` / `dladdr`.
 - CMake build without `build.cmd`, `tools/private_dlls.cpp` and the MSVC options; test hosts and paths in `tests`.
 
+## VapourSynth
+
+Video on the CPU works since 2026-12-27. To do:
+
+- Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
+  Waits for the stable external API that mvtools is getting; `src/gpu/mvtools_gpu.*` (exactly API 44) should move to it too.
+- Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
+- Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
+
 ## Scope sample (`samples/LavfiScope.avsi`)
 
 UHD 50p HLG: 75 fps with the Vulkan shader on the 4060 box, 66 with `gpu=false` (PREFETCH.md). The minimum, maximum and average
@@ -76,5 +66,4 @@ of the planes, by AviSynth on the CPU, cost the shader version 18 fps.
   report it. `samples/LavfiScope.avsi` converts to 4:2:2 before.
 - `libplacebo` compiles its shaders again after every jump (about 180 ms) unless `shader_cache=<path prefix>` is set: the
   plugin could set it by itself.
-- VapourSynth: first on the CPU, then with its own GPU frames (R82).
 - A run from start to end is slower than ffmpeg.exe (`hqdn3d`, 300 frames: 2.2 s against 1.3 s); cause unknown.

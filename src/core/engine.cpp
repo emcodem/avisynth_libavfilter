@@ -499,6 +499,7 @@ int64_t VideoEngine::index_of(const AVFrame& f) const {
 void VideoEngine::restart(int64_t wanted) {
   cache_.clear();
   next_ = 0;
+  must_reach_ = -1;
   open(wanted > 0 ? start_for(wanted, fps_) : AVRational{0, 1});
   valid_from_ = started_late_ ? wanted : 0;
 }
@@ -511,6 +512,7 @@ void VideoEngine::run_to(int64_t n, void* host) {
       next_ = f->pts == AV_NOPTS_VALUE ? INT64_MAX : index_of(*f) - first_index_;
       if (next_ < 0 || next_ > n) {  // the wanted frame does not come from there: from the start
         restart(0);
+        must_reach_ = n;
         continue;
       }
     }
@@ -531,8 +533,10 @@ void VideoEngine::run_to(int64_t n, void* host) {
 const AVFrame* VideoEngine::get(int64_t n, void* host) {
   n = std::clamp<int64_t>(n, 0, frames_ - 1);
   try {
-    const bool too_early = cache_.empty() ? n < next_ : n < cache_.front().n;
-    const bool far_ahead = late_start_ && !ended_ && n > next_ + opt_.cache + keep_unused_ + to_units(back_, fps_, AV_ROUND_UP);
+    // (a graph that an input frame has stopped is on its way to valid_from_ or must_reach_: go on with it)
+    const int64_t coming = ended_ ? next_ : std::max(next_, valid_from_);
+    const bool too_early = cache_.empty() ? n < coming : n < cache_.front().n;
+    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && n > coming + opt_.cache + keep_unused_ + to_units(back_, fps_, AV_ROUND_UP);
     if (!graph_ || too_early || far_ahead) restart(n);
     run_to(n, host);
     // The graph ended before frame n: its last frame, from a graph that starts early enough for that one. If nothing
@@ -543,6 +547,7 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
     }
     if (cache_.empty() && started_late_) {
       restart(0);
+      must_reach_ = n;
       run_to(n, host);
     }
   } catch (const Error&) {
@@ -556,6 +561,17 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
   Cached& c = cache_[static_cast<size_t>(std::max<int64_t>(i, 0))];
   c.used = true;
   return c.frame.get();
+}
+
+std::vector<std::pair<size_t, int64_t>> VideoEngine::missing(int64_t n) const {
+  constexpr int64_t kMost = 16;  // per input
+  std::vector<std::pair<size_t, int64_t>> out;
+  for (const Pad& p : pads()) {
+    if (!p.video || p.eof) continue;
+    const int64_t to = std::min({to_units(to_time(n, fps_), pad_rate(p), AV_ROUND_DOWN), p.next + kMost - 1, pad_length(p) - 1});
+    for (int64_t i = p.next; i <= to; ++i) out.emplace_back(p.clip, i);
+  }
+  return out;
 }
 
 Plan VideoEngine::plan() const {

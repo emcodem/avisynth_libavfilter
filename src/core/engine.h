@@ -174,7 +174,12 @@ class VideoEngine : public Engine {
   AVRational fps() const { return fps_; }
   int64_t frames() const { return frames_; }
   // Output frame n; valid until the next call. After the graph's end its last frame is repeated.
+  // An input that has no frame yet can throw something that is not an Error: the graph stays as it is, and get() called
+  // again goes on from there.
   const AVFrame* get(int64_t n, void* host);
+  bool started_late() const { return started_late_; }  // the current graph did not start at 0
+  // Input frames (clip, frame) the graph will want on the way to output frame n, as far as the frame rates tell.
+  std::vector<std::pair<size_t, int64_t>> missing(int64_t n) const;
   Plan plan() const;
   // So many frames more than the cache holds are kept as long as nobody has asked for the oldest: with several threads
   // the requests do not come in order.
@@ -195,6 +200,7 @@ class VideoEngine : public Engine {
   int64_t first_index_ = 0;  // what the time of output frame 0 says its number is (tblend: 1)
   int64_t next_ = 0;         // number of the frame pull() gives next
   int64_t valid_from_ = 0;   // frames before this one lack what the filters look back to (graph that started late)
+  int64_t must_reach_ = -1;  // up to here the graph has to run from the start: starting late did not give this frame
   struct Cached {
     int64_t n;
     FramePtr frame;
