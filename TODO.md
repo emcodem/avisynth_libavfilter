@@ -51,6 +51,7 @@ Windows only so far. To do:
 Video on the CPU works since 2026-12-27. To do:
 
 - Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
+  Waits for the stable external API that mvtools is getting; `src/gpu/mvtools_gpu.*` (exactly API 44) should move to it too.
 - Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
 - Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
 
