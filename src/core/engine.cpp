@@ -242,6 +242,7 @@ void Engine::open(AVRational start) {
   pads_.clear();
   sink_ = nullptr;
   ended_ = false;
+  hungry_ = false;
   started_late_ = false;
 
   LogCapture log;
@@ -444,6 +445,10 @@ FramePtr Engine::pull(void* host) {
   FramePtr f(av_frame_alloc());
   if (!f) throw Error("out of memory");
   while (!ended_) {
+    if (hungry_) {  // (an input that throws is asked again, not the graph: it would count that)
+      feed(host);
+      hungry_ = false;
+    }
     const int r = av_buffersink_get_frame(sink_, f.get());
     if (r >= 0) {
       ++stats.made;
@@ -452,11 +457,52 @@ FramePtr Engine::pull(void* host) {
     if (r == AVERROR_EOF)
       ended_ = true;
     else if (r == AVERROR(EAGAIN))
-      feed(host);
+      hungry_ = true;
     else
       throw Error("filter graph: " + err_text(r));
   }
   return nullptr;
+}
+
+std::vector<Span> Engine::missing(int64_t last, AVRational rate) const {
+  std::vector<Span> out;
+  for (const Pad& p : pads_) {
+    const int64_t to = std::min(to_units(to_time(last, rate), pad_rate(p), AV_ROUND_DOWN), pad_length(p) - 1);
+    if (!p.eof && p.next <= to) out.push_back({p.clip, p.video, p.next, to});
+  }
+  return out;
+}
+
+Plan Engine::plan(int64_t first, int64_t last, AVRational rate) const {
+  Plan p;
+  p.rate = rate;
+  p.first = first;
+  p.last = last;
+  for (const Pad& pad : pads_) {
+    const int64_t ahead = last < 0 ? 0 : pad.next - 1 - to_units(to_time(last, rate), pad_rate(pad), AV_ROUND_DOWN);
+    p.inputs.push_back({pad.clip, pad.video, pad_rate(pad), pad_length(pad), ahead});
+  }
+  return p;
+}
+
+std::vector<Span> Plan::spans(int64_t from, int64_t to) const {
+  std::vector<Span> out;
+  if (from >= first && to <= last) return out;
+  for (const Input& in : inputs) {
+    const auto at = [&](int64_t i) { return to_units(to_time(i, rate), in.rate, AV_ROUND_DOWN) + in.ahead; };
+    const Span s{in.clip, in.video, std::max<int64_t>(at(from - 1) + 1, 0), std::min(at(to), in.length - 1)};
+    if (s.from <= s.to) out.push_back(s);
+  }
+  return out;
+}
+
+std::vector<std::pair<size_t, int64_t>> Plan::wanted(int64_t n) const {
+  constexpr int64_t kMost = 8;  // per input
+  std::vector<std::pair<size_t, int64_t>> out;
+  for (const Span& s : spans(n, n))
+    if (s.video)
+      for (int64_t i = std::max(s.from, s.to - kMost + 1); i <= s.to; ++i) out.emplace_back(s.clip, i);
+  return out;
 }
 
 // ---- VideoEngine
@@ -563,42 +609,6 @@ const AVFrame* VideoEngine::get(int64_t n, void* host) {
   return c.frame.get();
 }
 
-std::vector<std::pair<size_t, int64_t>> VideoEngine::missing(int64_t n) const {
-  constexpr int64_t kMost = 16;  // per input
-  std::vector<std::pair<size_t, int64_t>> out;
-  for (const Pad& p : pads()) {
-    if (!p.video || p.eof) continue;
-    const int64_t to = std::min({to_units(to_time(n, fps_), pad_rate(p), AV_ROUND_DOWN), p.next + kMost - 1, pad_length(p) - 1});
-    for (int64_t i = p.next; i <= to; ++i) out.emplace_back(p.clip, i);
-  }
-  return out;
-}
-
-Plan VideoEngine::plan() const {
-  Plan p;
-  p.fps = fps_;
-  if (!cache_.empty()) p.first = cache_.front().n, p.last = cache_.back().n;
-  for (const Pad& pad : pads()) {
-    if (!pad.video) continue;
-    const AVRational rate = pad_rate(pad);
-    const int64_t ahead = p.last < 0 ? 0 : pad.next - 1 - to_units(to_time(p.last, fps_), rate, AV_ROUND_DOWN);
-    p.inputs.push_back({pad.clip, rate, pad_length(pad), ahead});
-  }
-  return p;
-}
-
-std::vector<std::pair<size_t, int64_t>> Plan::wanted(int64_t n) const {
-  constexpr int64_t kMost = 8;  // per input
-  std::vector<std::pair<size_t, int64_t>> out;
-  if (n >= first && n <= last) return out;
-  for (const Input& in : inputs) {
-    const auto at = [&](int64_t i) { return to_units(to_time(i, fps), in.rate, AV_ROUND_DOWN) + in.ahead; };
-    const int64_t to = std::min(at(n), in.length - 1);
-    for (int64_t i = std::max({at(n - 1) + 1, to - kMost + 1, int64_t{0}}); i <= to; ++i) out.emplace_back(in.clip, i);
-  }
-  return out;
-}
-
 // ---- AudioEngine
 
 AudioEngine::AudioEngine(std::string graph, int output, std::vector<Clip> clips, std::vector<AVSampleFormat> formats,
@@ -625,7 +635,9 @@ void AudioEngine::set_sink_formats(AVFilterContext* sink) {
 void AudioEngine::restart(int64_t wanted) {
   blocks_.clear();
   next_ = 0;
+  must_reach_ = -1;
   open(wanted > 0 ? start_for(wanted, {rate_, 1}) : AVRational{0, 1});
+  goal_ = started_late_ ? wanted : 0;
 }
 
 void AudioEngine::copy(const FramePtr& f, int64_t at, uint8_t* dst, int64_t start, int64_t count) const {
@@ -646,10 +658,11 @@ void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
   count = std::min(count, samples_ - start);
   if (count <= 0) return;
 
-  const int64_t keep = rate_ * int64_t{10};  // samples kept for jumps back
+  const int64_t keep = std::max(rate_ * int64_t{10}, disorder_);  // samples kept for jumps back
   try {
-    const int64_t have = blocks_.empty() ? next_ : blocks_.front().at;
-    const bool far_ahead = late_start_ && !ended_ && start > next_ + rate_ + to_units(back_, {rate_, 1}, AV_ROUND_UP);
+    // (a graph that an input has stopped is on its way to goal_ or must_reach_: go on with it)
+    const int64_t coming = std::max(next_, goal_), have = blocks_.empty() ? coming : blocks_.front().at;
+    const bool far_ahead = late_start_ && !ended_ && next_ > must_reach_ && start > coming + std::max<int64_t>(rate_, disorder_) + to_units(back_, {rate_, 1}, AV_ROUND_UP);
     if (!graph_ || start < have || far_ahead) restart(start);
     for (const Block& b : blocks_) copy(b.frame, b.at, dst, start, count);
     while (!ended_ && next_ < start + count) {
@@ -660,6 +673,7 @@ void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
                                          : av_rescale_q(f->pts, av_buffersink_get_time_base(sink_), {1, rate_});
         if (next_ < 0 || next_ > start) {
           restart(0);
+          must_reach_ = start;
           continue;
         }
       }
@@ -676,6 +690,11 @@ void AudioEngine::get(void* dst_, int64_t start, int64_t count, void* host) {
     blocks_.clear();
     throw;
   }
+}
+
+void AudioEngine::pieces(int64_t start, int64_t count, const std::function<void(const AVFrame&)>& use) const {
+  for (const Block& b : blocks_)
+    if (b.at < start + count && b.at + b.frame->nb_samples > start) use(*b.frame);
 }
 
 }  // namespace lavfi

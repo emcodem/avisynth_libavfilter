@@ -1,14 +1,18 @@
-// VapourSynth adapter (namespace lavfi): Filter(clips, graph), Source(graph), Version(). Video only.
+// VapourSynth adapter (namespace lavfi): Filter(clips, graph, audio=...), Source(graph), DecodeFromPCM(audio), Version().
 // FilterVk, SourceVk: the graph works on Vulkan frames; its clips and outputs can be GPU frames of VapourSynth.
+//
+// Sound has nodes of its own here, in frames of 3072 samples: audio[i] is the sound of input i. A graph with picture and
+// sound gives "clip" and "audio".
 //
 // VapourSynth does not let a filter wait for an input frame: it has to ask for frames and return. So a request asks for
 // the frames the graph probably wants. If the graph wants another one all the same, the engine stops there (NotThere),
-// the request asks for that one too, and goes on when it has come.
+// the request asks for that one too, and goes on when it has come. The sound works the same way.
 //
 // Requests come in any order. A higher one runs the graph over the lower ones; their pictures stay in the engine's cache
-// until they are asked for. VapourSynth runs one request at a time here (fmParallelRequests).
+// until they are asked for, and the newest seconds of sound. VapourSynth runs one request at a time here (fmParallelRequests).
 #include <VapourSynth4.h>
 
+#include "core/decode.h"
 #include "core/engine.h"
 #include "core/fields.h"
 #include "core/trace.h"
@@ -40,7 +44,7 @@ using lavfi::Error;
 using lavfi::FramePtr;
 using lavfi::GpuCore;
 using lavfi::vs_plane;
-using Key = std::pair<size_t, int64_t>;  // clip, frame
+using Key = std::pair<size_t, int64_t>;  // node, frame
 
 const VSAPI* vsapi = nullptr;  // the same for the whole process
 bool new_range = false;        // _Range (0 limited, 1 full) has replaced _ColorRange (0 full, 1 limited): API 4.2
@@ -80,7 +84,7 @@ constexpr Format kFormats[] = {
     {cfRGB, stFloat, 32, 0, 0, AV_PIX_FMT_GBRPF32LE},
 };
 
-bool on_gpu(VSNode* n) { return gpu_clips && vsapi->getNodeResidency(n) == nrGPU; }
+bool on_gpu(VSNode* n) { return gpu_clips && vsapi->getNodeType(n) == mtVideo && vsapi->getNodeResidency(n) == nrGPU; }
 bool on_gpu(const VSFrame* f) { return gpu_clips && vsapi->getFrameResidency(f) == nrGPU; }
 
 constexpr int kAlign = 64;  // what FFmpeg's SIMD code may expect of planes and strides
@@ -147,6 +151,17 @@ FramePtr to_ffmpeg(const VSFrame* src, AVPixelFormat fmt) {
   return f;
 }
 
+// what the filters measured: lavfi.signalstats.YAVG -> lavfi_signalstats_YAVG
+void set_measured(VSMap* m, const AVFrame& f) {
+  for (const AVDictionaryEntry* e = nullptr; (e = av_dict_iterate(f.metadata, e));) {
+    std::string key = e->key;
+    for (char& c : key)
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = '_';
+    if (key.empty() || (key[0] >= '0' && key[0] <= '9')) key.insert(0, "_");
+    vsapi->mapSetData(m, key.c_str(), e->value, -1, dtUtf8, maReplace);
+  }
+}
+
 // gpu, copy: for Vulkan frames, else null
 const VSFrame* to_vs(const AVFrame* f, int n, const VSVideoInfo& vi, const lavfi::Fields& fields, GpuCore* gpu,
                      lavfi::SharedCopy* copy, VSCore* core) {
@@ -184,19 +199,12 @@ const VSFrame* to_vs(const AVFrame* f, int n, const VSVideoInfo& vi, const lavfi
   set("_DurationNum", true, vi.fpsDen);
   set("_DurationDen", true, vi.fpsNum);
 
-  // what the filters measured: lavfi.signalstats.YAVG -> lavfi_signalstats_YAVG
-  for (const AVDictionaryEntry* e = nullptr; (e = av_dict_iterate(f->metadata, e));) {
-    std::string key = e->key;
-    for (char& c : key)
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = '_';
-    if (key.empty() || (key[0] >= '0' && key[0] <= '9')) key.insert(0, "_");
-    vsapi->mapSetData(m, key.c_str(), e->value, -1, dtUtf8, maReplace);
-  }
+  set_measured(m, *f);
   return dst;
 }
 
-struct NotThere {  // an input frame that has not come yet
-  Key key;
+struct NotThere {  // input frames that have not come yet
+  std::vector<Key> keys;
 };
 
 // A request for an output frame, between VapourSynth's calls.
@@ -204,6 +212,7 @@ struct Request {
   std::map<Key, Frame> frames;  // input frames that have come; null: a GPU frame to be taken in this call, if it is needed
   std::vector<Key> asked;       // and those on their way
   std::vector<Key> taken;       // by the graph, in this call
+  int64_t ahead = 0;            // sound frames to ask for beyond those the graph wants: grows while it reads ahead
   lavfi::Trace::Request times{};
   lavfi::Stats stats;
 };
@@ -232,6 +241,7 @@ struct Host {
   VSFrameContext* ctx = nullptr;
   GpuCore* gpu = nullptr;
   std::map<size_t, Node> downloads{};  // of GPU clips: only a request can have the GPU frames themselves
+  std::map<Key, Frame> sound{};        // without a request: the newest frame of every node
 
   // calls use(frame)
   template <class F>
@@ -246,10 +256,46 @@ struct Host {
       return use(wait_for(from.get(), n).get());
     }
     const auto it = request->frames.find({index, n});
-    if (it == request->frames.end()) throw NotThere{{index, n}};
+    if (it == request->frames.end()) throw NotThere{{{index, n}}};
     if (!it->second) it->second.reset(gpu->take(static_cast<int>(n), node.get(), ctx));
     request->taken.push_back(it->first);
     return use(it->second.get());
+  }
+
+  // samples start .. start + count - 1, interleaved
+  template <class T>
+  void samples(const Node& node, size_t index, T* dst, int64_t start, int count) {
+    constexpr int64_t kFrame = VS_AUDIO_FRAME_SAMPLES;
+    const int64_t end = start + count, last = (end - 1) / kFrame;
+    if (request) {
+      NotThere absent;
+      for (int64_t n = start / kFrame; n <= last; ++n)
+        if (!request->frames.count({index, n})) absent.keys.emplace_back(index, n);
+      if (!absent.keys.empty()) throw absent;
+    }
+    const VSAudioInfo& ai = *vsapi->getAudioInfo(node.get());
+    const int channels = ai.format.numChannels;
+    for (int64_t n = start / kFrame; n <= last; ++n) {
+      const VSFrame* f = request ? request->frames.at({index, n}).get() : read(node, {index, n});
+      const int64_t from = std::max(start, n * kFrame), to = std::min(end, (n + 1) * kFrame);
+      if (vsapi->getFrameLength(f) < to - n * kFrame) throw Error("sound frame " + std::to_string(n) + " is too short");
+      for (int c = 0; c < channels; ++c) {
+        const T* s = reinterpret_cast<const T*>(vsapi->getReadPtr(f, c)) + (from - n * kFrame);
+        T* d = dst + (from - start) * channels + c;
+        for (int64_t i = 0; i < to - from; ++i) d[i * channels] = s[i];
+      }
+      if (request && (to == (n + 1) * kFrame || to == ai.numSamples)) request->taken.emplace_back(index, n);
+    }
+  }
+
+ private:
+  const VSFrame* read(const Node& node, Key key) {
+    Frame& f = sound[key];
+    if (!f) {
+      f = wait_for(node.get(), key.second);
+      for (auto i = sound.begin(); i != sound.end();) i = i->first.first == key.first && i->first != key ? sound.erase(i) : std::next(i);
+    }
+    return f.get();
   }
 };
 
@@ -337,12 +383,207 @@ lavfi::VideoInput video_input(const Node& node, size_t index, bool used, const l
   return in;
 }
 
+// index: of the node in Key
+lavfi::AudioInput audio_input(const Node& node, size_t index) {
+  const VSAudioInfo& ai = *vsapi->getAudioInfo(node.get());
+  lavfi::AudioInput in;
+  in.rate = ai.sampleRate;
+  in.channels = ai.format.numChannels;
+  in.samples = ai.numSamples;
+  in.mask = ai.format.channelLayout;  // (the same bits and the same order as in FFmpeg)
+  // 17 to 31 bit are at the top of 32
+  in.format = ai.format.sampleType == stFloat ? AV_SAMPLE_FMT_FLT : ai.format.bytesPerSample == 2 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_S32;
+  in.get = [node, index, small = ai.format.bytesPerSample == 2](void* dst, int64_t start, int count, void* host) {
+    Host& h = *static_cast<Host*>(host);
+    if (small)
+      h.samples(node, index, static_cast<uint16_t*>(dst), start, count);
+    else
+      h.samples(node, index, static_cast<uint32_t*>(dst), start, count);
+  };
+  return in;
+}
+
+// An output: a node of its own.
 class Stream {
  public:
+  explicit Stream(std::vector<Node> nodes, size_t videos = 0) : nodes_(std::move(nodes)), videos_(videos) {}
+  virtual ~Stream() = default;
+  Stream(const Stream&) = delete;
+  Stream& operator=(const Stream&) = delete;
+
+  std::shared_ptr<lavfi::Trace> log;
+  int log_number = 0;
+
+  // null: VapourSynth did not accept it; otherwise the node owns this
+  VSNode* node(const char* name, VSCore* core) {
+    std::vector<VSFilterDependency> deps;
+    std::vector<size_t> seen;
+    for (const auto& i : plan_.inputs) {
+      const size_t k = key(i.clip, i.video);
+      if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
+      seen.push_back(k);
+      deps.push_back({nodes_[k].get(), rpGeneral});
+    }
+    source_ = deps.empty();
+    return create(name, source_ ? fmUnordered : fmParallelRequests, deps, core);
+  }
+
+ protected:
+  virtual VSNode* create(const char* name, int mode, const std::vector<VSFilterDependency>& deps, VSCore* core) = 0;
+  virtual std::pair<int64_t, int64_t> range(int n) const { return {n, n}; }  // of the output, in units of the plan
+  // The output frame; throws NotThere. The time when the graph was done goes to made.
+  virtual const VSFrame* make(int n, Host& host, Clock::time_point& made) = 0;
+  virtual std::vector<lavfi::Span> missing(int64_t last) const = 0;
+  virtual lavfi::Plan plan() const = 0;
+  virtual lavfi::Stats& stats() = 0;
+  // whether a request keeps the input frames that were taken, see go_on()
+  virtual bool keep_taken() const = 0;
+
+  static void VS_CC free(void* instance, VSCore*, const VSAPI*) { delete static_cast<Stream*>(instance); }
+
+  static const VSFrame* VS_CC get_frame(int n, int reason, void* instance, void** data, VSFrameContext* ctx, VSCore* core,
+                                        const VSAPI*) {
+    auto& s = *static_cast<Stream*>(instance);
+    auto* request = static_cast<Request*>(*data);
+    if (reason == arInitial) *data = request = new Request;
+    const VSFrame* out = nullptr;
+    bool done = true;
+    try {
+      if (reason == arInitial)
+        done = s.begin(n, *request, ctx, core, out);
+      else if (reason == arAllFramesReady)
+        done = s.go_on(n, *request, ctx, core, out);
+    } catch (const std::exception& e) {
+      vsapi->setFilterError((std::string("lavfi: ") + e.what()).c_str(), ctx);
+    }
+    if (done) {
+      delete request;
+      *data = nullptr;
+    }
+    return out;
+  }
+
+  std::vector<Node> nodes_;  // the clips, then the sounds
+  const size_t videos_;      // so many clips
+  std::shared_ptr<GpuCore> gpu_;
+  lavfi::Plan plan_;  // of the engine, after its last run
+  char kind_ = 'V';   // in the log
+  bool read_on_ = true;  // see Request::ahead
+
+ private:
+  // Both: true when the request is finished; false when it has asked for input frames.
+  bool begin(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
+    const auto [from, to] = range(n);
+    r.times.kind = kind_;
+    r.times.n = from;
+    r.times.arrived = Clock::now();
+    if (source_) return go_on(n, r, ctx, core, out);
+    std::vector<Key> want;
+    {
+      std::lock_guard<std::mutex> l(plan_lock_);  // (another request may be running the engine)
+      want = keys(plan_.spans(from, to), 8, true);
+      if (want.empty()) {  // probably made already; but a request has to ask for something before its turn
+        const auto& i = plan_.inputs[0];
+        const int64_t at = std::clamp<int64_t>(av_rescale_q(from, av_inv_q(plan_.rate), av_inv_q(i.rate)), 0, i.length - 1);
+        want = keys({{i.clip, i.video, at, at}}, 1, true);
+      }
+    }
+    ask(want, r, ctx);
+    return false;
+  }
+
+  bool go_on(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
+    for (const Key& k : r.asked) {
+      if (on_gpu(nodes_[k.first].get())) {
+        r.frames[k];
+        continue;
+      }
+      const int i = static_cast<int>(k.second);
+      if (const VSFrame* f = vsapi->getFrameFilter(i, nodes_[k.first].get(), ctx)) r.frames[k] = Frame(f);
+      vsapi->releaseFrameEarly(nodes_[k.first].get(), i, ctx);  // r has it
+    }
+    r.asked.clear();
+    const Clock::time_point now = Clock::now();
+    if (r.times.fetched == Clock::time_point{}) r.times.fetched = r.times.locked = now;
+
+    stats() = {};
+    Host host{core, &r, ctx, gpu_.get()};
+    std::vector<Key> want;
+    try {
+      out = make(n, host, r.times.made);
+    } catch (const NotThere& e) {
+      want = keys(missing(range(n).second), 16, false);
+      want.insert(want.end(), e.keys.begin(), e.keys.end());
+      const Key k = e.keys.back();
+      if (k.first >= videos_ && read_on_) {
+        const int64_t last = vsapi->getAudioInfo(nodes_[k.first].get())->numFrames - 1;
+        for (int64_t i = 1; i <= r.ahead && k.second + i <= last; ++i) want.emplace_back(k.first, k.second + i);
+        r.ahead = std::min<int64_t>(2 * r.ahead + 1, 15);
+      }
+    }
+    add(r.stats, stats());
+    {
+      std::lock_guard<std::mutex> l(plan_lock_);
+      plan_ = plan();
+    }
+    if (!out) {
+      // What the graph has taken is not needed again, except when another request makes it start somewhere else
+      // meanwhile. Two of those could go on forever if they had to fetch everything again; so they keep it. From the start
+      // (that can be the whole clip) this cannot happen: only a lower request starts such a graph again.
+      if (!keep_taken())
+        for (const Key& k : r.taken) r.frames.erase(k);
+      r.taken.clear();
+      for (auto& [k, waiting] : r.frames)
+        if (!waiting) waiting.reset(gpu_->take(static_cast<int>(k.second), nodes_[k.first].get(), ctx));
+      ask(want, r, ctx);
+      return false;
+    }
+    r.times.done = Clock::now();
+    if (log) log->add(log_number, r.times, r.stats);
+    return true;
+  }
+
+  size_t key(size_t clip, bool video) const { return video ? clip : videos_ + clip; }
+
+  // the frames with these inputs; at most so many of each, the last or the first ones
+  std::vector<Key> keys(const std::vector<lavfi::Span>& spans, int64_t most, bool last) const {
+    std::vector<Key> out;
+    for (const lavfi::Span& s : spans) {
+      const int unit = s.video ? 1 : VS_AUDIO_FRAME_SAMPLES;
+      const int64_t a = s.from / unit, b = s.to / unit;
+      for (int64_t i = last ? std::max(a, b - most + 1) : a; i <= (last ? b : std::min(b, a + most - 1)); ++i) out.emplace_back(key(s.clip, s.video), i);
+    }
+    return out;
+  }
+
+  void ask(const std::vector<Key>& want, Request& r, VSFrameContext* ctx) {
+    for (const Key& k : want) {
+      if (r.frames.count(k) || std::find(r.asked.begin(), r.asked.end(), k) != r.asked.end()) continue;
+      vsapi->requestFrameFilter(static_cast<int>(k.second), nodes_[k.first].get(), ctx);
+      r.asked.push_back(k);
+    }
+  }
+
+  static void add(lavfi::Stats& sum, const lavfi::Stats& s) {
+    sum.input += s.input;
+    sum.open += s.open;
+    sum.made += s.made;
+    sum.fed += s.fed;
+    sum.opens += s.opens;
+  }
+
+  bool source_ = false;
+  std::mutex plan_lock_;
+};
+
+class VideoStream : public Stream {
+ public:
   // gpu: null without GPU frames, then no_gpu says why
-  Stream(std::unique_ptr<lavfi::VideoEngine> e, std::vector<Node> nodes, std::shared_ptr<GpuCore> gpu,
-         const std::string& no_gpu, VSCore* core)
-      : nodes_(std::move(nodes)), gpu_(std::move(gpu)), engine_(std::move(e)), plan_(engine_->plan()) {
+  VideoStream(std::unique_ptr<lavfi::VideoEngine> e, std::vector<Node> nodes, size_t videos, std::shared_ptr<GpuCore> gpu,
+              const std::string& no_gpu, VSCore* core)
+      : Stream(std::move(nodes), videos), engine_(std::move(e)) {
+    gpu_ = std::move(gpu);
+    plan_ = engine_->plan();
     const bool vulkan = engine_->format() == AV_PIX_FMT_VULKAN;
     const AVPixelFormat format = vulkan ? engine_->sw_format() : engine_->format();
     vi_.width = engine_->width();
@@ -370,136 +611,144 @@ class Stream {
     engine_->keep_unused(std::min<int64_t>(int64_t{2} * info.numThreads, most / std::max<int64_t>(bytes, 1)));
   }
 
-  std::shared_ptr<lavfi::Trace> log;
-  int log_number = 0;
   lavfi::Fields fields;
 
-  VSNode* node(const char* name, VSCore* core) {
-    std::vector<VSFilterDependency> deps;
-    for (const auto& i : plan_.inputs) deps.push_back({nodes_[i.clip].get(), rpGeneral});
-    source_ = deps.empty();
-    const int mode = source_ ? fmUnordered : fmParallelRequests, n = static_cast<int>(deps.size());
+ private:
+  VSNode* create(const char* name, int mode, const std::vector<VSFilterDependency>& deps, VSCore* core) override {
+    const int n = static_cast<int>(deps.size());
     if (copy_) return vsapi->createVideoFilterEx2(name, &vi_, get_frame, free, mode, ffGPUOutput, deps.data(), n, this, core);
     return vsapi->createVideoFilter2(name, &vi_, get_frame, free, mode, deps.data(), n, this, core);
   }
-
- private:
-  static void VS_CC free(void* instance, VSCore*, const VSAPI*) { delete static_cast<Stream*>(instance); }
-
-  static const VSFrame* VS_CC get_frame(int n, int reason, void* instance, void** data, VSFrameContext* ctx, VSCore* core,
-                                        const VSAPI*) {
-    auto& s = *static_cast<Stream*>(instance);
-    auto* request = static_cast<Request*>(*data);
-    if (reason == arInitial) *data = request = new Request;
-    const VSFrame* out = nullptr;
-    bool done = true;
-    try {
-      if (reason == arInitial)
-        done = s.begin(n, *request, ctx, core, out);
-      else if (reason == arAllFramesReady)
-        done = s.go_on(n, *request, ctx, core, out);
-    } catch (const std::exception& e) {
-      vsapi->setFilterError((std::string("lavfi: ") + e.what()).c_str(), ctx);
-    }
-    if (done) {
-      delete request;
-      *data = nullptr;
-    }
-    return out;
+  const VSFrame* make(int n, Host& host, Clock::time_point& made) override {
+    const FramePtr f(av_frame_clone(engine_->get(n, &host)));
+    if (!f) throw Error("out of memory");
+    made = Clock::now();
+    return to_vs(f.get(), n, vi_, fields, copy_ ? gpu_.get() : nullptr, copy_.get(), host.core);
   }
+  std::vector<lavfi::Span> missing(int64_t last) const override { return engine_->missing(last); }
+  lavfi::Plan plan() const override { return engine_->plan(); }
+  lavfi::Stats& stats() override { return engine_->stats; }
+  bool keep_taken() const override { return engine_->started_late(); }
 
-  // Both: true when the request is finished; false when it has asked for input frames.
-  bool begin(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
-    r.times.kind = 'V';
-    r.times.n = n;
-    r.times.arrived = Clock::now();
-    if (source_) return go_on(n, r, ctx, core, out);
-    std::vector<Key> want;
-    {
-      std::lock_guard<std::mutex> l(plan_lock_);  // (another request may be running the engine)
-      want = plan_.wanted(n);
-      if (want.empty()) {  // probably made already; but a request has to ask for something before its turn
-        const auto& i = plan_.inputs[0];
-        want.emplace_back(i.clip, std::clamp<int64_t>(av_rescale_q(n, av_inv_q(plan_.fps), av_inv_q(i.rate)), 0, i.length - 1));
-      }
-    }
-    ask(want, r, ctx);
-    return false;
-  }
-
-  bool go_on(int n, Request& r, VSFrameContext* ctx, VSCore* core, const VSFrame*& out) {
-    for (const Key& k : r.asked) {
-      if (on_gpu(nodes_[k.first].get())) {
-        r.frames[k];
-        continue;
-      }
-      const int i = static_cast<int>(k.second);
-      if (const VSFrame* f = vsapi->getFrameFilter(i, nodes_[k.first].get(), ctx)) r.frames[k] = Frame(f);
-      vsapi->releaseFrameEarly(nodes_[k.first].get(), i, ctx);  // r has it
-    }
-    r.asked.clear();
-    const Clock::time_point now = Clock::now();
-    if (r.times.fetched == Clock::time_point{}) r.times.fetched = r.times.locked = now;
-
-    engine_->stats = {};
-    Host host{core, &r, ctx, gpu_.get()};
-    FramePtr f;
-    std::vector<Key> want;
-    try {
-      f.reset(av_frame_clone(engine_->get(n, &host)));
-      if (!f) throw Error("out of memory");
-    } catch (const NotThere& e) {
-      want = engine_->missing(n);
-      want.push_back(e.key);
-    }
-    add(r.stats, engine_->stats);
-    {
-      std::lock_guard<std::mutex> l(plan_lock_);
-      plan_ = engine_->plan();
-    }
-    if (!f) {
-      // What the graph has taken is not needed again, except when another request makes it start somewhere else
-      // meanwhile. Two of those could go on forever if they had to fetch everything again; so they keep it. From the start
-      // (that can be the whole clip) this cannot happen: only a lower request starts such a graph again.
-      if (!engine_->started_late())
-        for (const Key& k : r.taken) r.frames.erase(k);
-      r.taken.clear();
-      for (auto& [k, waiting] : r.frames)
-        if (!waiting) waiting.reset(gpu_->take(static_cast<int>(k.second), nodes_[k.first].get(), ctx));
-      ask(want, r, ctx);
-      return false;
-    }
-    r.times.made = Clock::now();
-    out = to_vs(f.get(), n, vi_, fields, copy_ ? gpu_.get() : nullptr, copy_.get(), core);
-    r.times.done = Clock::now();
-    if (log) log->add(log_number, r.times, r.stats);
-    return true;
-  }
-
-  void ask(const std::vector<Key>& want, Request& r, VSFrameContext* ctx) {
-    for (const Key& k : want) {
-      if (r.frames.count(k) || std::find(r.asked.begin(), r.asked.end(), k) != r.asked.end()) continue;
-      vsapi->requestFrameFilter(static_cast<int>(k.second), nodes_[k.first].get(), ctx);
-      r.asked.push_back(k);
-    }
-  }
-
-  static void add(lavfi::Stats& sum, const lavfi::Stats& s) {
-    sum.input += s.input;
-    sum.open += s.open;
-    sum.made += s.made;
-    sum.fed += s.fed;
-    sum.opens += s.opens;
-  }
-
-  std::vector<Node> nodes_;
-  std::shared_ptr<GpuCore> gpu_;
   std::unique_ptr<lavfi::SharedCopy> copy_;  // of the output, when that is on the GPU
   std::unique_ptr<lavfi::VideoEngine> engine_;
   VSVideoInfo vi_{};
-  bool source_ = false;
-  std::mutex plan_lock_;
-  lavfi::Plan plan_;  // of the engine, after its last run
+};
+
+// The speakers of an output. FFmpeg may not know them, or name some that VapourSynth lacks: then the usual ones for this
+// number of channels, or else the first ones.
+uint64_t layout_for(uint64_t mask, int channels) {
+  constexpr uint64_t kKnown = 0x3FFFF | uint64_t{0x7F} << acStereoLeft;  // VSAudioChannels
+  if (mask && !(mask & ~kKnown)) return mask;
+  AVChannelLayout l{};
+  av_channel_layout_default(&l, channels);
+  mask = l.order == AV_CHANNEL_ORDER_NATIVE ? l.u.mask : 0;
+  av_channel_layout_uninit(&l);
+  if (mask && !(mask & ~kKnown)) return mask;
+  mask = 0;
+  for (int bit = 0; bit < 64 && channels > 0; ++bit)
+    if (kKnown >> bit & 1) mask |= uint64_t{1} << bit, --channels;
+  if (channels) throw Error("VapourSynth has at most 25 channels, the sound has " + std::to_string(25 + channels));
+  return mask;
+}
+
+class SoundStream : public Stream {
+ protected:
+  SoundStream(std::vector<Node> nodes, size_t videos, AVSampleFormat format, int rate, uint64_t mask, int channels, int64_t samples,
+              VSCore* core)
+      : Stream(std::move(nodes), videos) {
+    kind_ = 'A';
+    const int bits = format == AV_SAMPLE_FMT_S16 ? 16 : 32;
+    if (!vsapi->queryAudioFormat(&ai_.format, format == AV_SAMPLE_FMT_FLT ? stFloat : stInteger, bits, layout_for(mask, channels), core))
+      throw Error("VapourSynth does not have the format of the sound");
+    if (samples > int64_t{INT_MAX} * VS_AUDIO_FRAME_SAMPLES) throw Error("the output has too many samples");
+    ai_.sampleRate = rate;
+    ai_.numSamples = samples;
+  }
+
+  // start and count: of the frame
+  virtual void get(void* dst, int64_t start, int count, Host& host) = 0;
+  virtual void properties(VSMap*, int64_t, int) const {}
+
+  VSAudioInfo ai_{};
+
+ private:
+  VSNode* create(const char* name, int mode, const std::vector<VSFilterDependency>& deps, VSCore* core) override {
+    return vsapi->createAudioFilter2(name, &ai_, get_frame, free, mode, deps.data(), static_cast<int>(deps.size()), this, core);
+  }
+  std::pair<int64_t, int64_t> range(int n) const override {
+    const int64_t start = int64_t{n} * VS_AUDIO_FRAME_SAMPLES;
+    return {start, std::min(start + VS_AUDIO_FRAME_SAMPLES, ai_.numSamples) - 1};
+  }
+  const VSFrame* make(int n, Host& host, Clock::time_point& made) override {
+    const auto [start, last] = range(n);
+    const int count = static_cast<int>(last - start + 1);
+    std::vector<uint32_t> packed(static_cast<size_t>(VS_AUDIO_FRAME_SAMPLES) * ai_.format.numChannels);
+    get(packed.data(), start, count, host);
+    made = Clock::now();
+    VSFrame* f = vsapi->newAudioFrame(&ai_.format, count, nullptr, host.core);
+    if (ai_.format.bytesPerSample == 2)
+      split(f, reinterpret_cast<const uint16_t*>(packed.data()), count);
+    else
+      split(f, packed.data(), count);
+    properties(vsapi->getFramePropertiesRW(f), start, count);
+    return f;
+  }
+  template <class T>
+  void split(VSFrame* f, const T* s, int count) const {
+    const int channels = ai_.format.numChannels;
+    for (int c = 0; c < channels; ++c) {
+      T* d = reinterpret_cast<T*>(vsapi->getWritePtr(f, c));
+      for (int i = 0; i < count; ++i) d[i] = s[static_cast<int64_t>(i) * channels + c];
+    }
+  }
+};
+
+class AudioStream : public SoundStream {
+ public:
+  AudioStream(std::unique_ptr<lavfi::AudioEngine> e, std::vector<Node> nodes, size_t videos, VSCore* core)
+      : SoundStream(std::move(nodes), videos, e->format(), e->rate(), e->mask(), e->channels(), e->samples(), core), engine_(std::move(e)) {
+    plan_ = engine_->plan();
+    VSCoreInfo info;
+    vsapi->getCoreInfo(core, &info);
+    engine_->expect_disorder((int64_t{2} * info.numThreads + 1) * VS_AUDIO_FRAME_SAMPLES);
+  }
+
+ private:
+  void get(void* dst, int64_t start, int count, Host& host) override { engine_->get(dst, start, count, &host); }
+  void properties(VSMap* m, int64_t start, int count) const override {
+    engine_->pieces(start, count, [m](const AVFrame& f) { set_measured(m, f); });
+  }
+  std::vector<lavfi::Span> missing(int64_t last) const override { return engine_->missing(last); }
+  lavfi::Plan plan() const override { return engine_->plan(); }
+  lavfi::Stats& stats() override { return engine_->stats; }
+  bool keep_taken() const override { return engine_->started_late(); }
+
+  std::unique_ptr<lavfi::AudioEngine> engine_;
+};
+
+// Sound that is data in PCM, decoded.
+class DecodedStream : public SoundStream {
+ public:
+  DecodedStream(const Node& node, const lavfi::AudioInput& in, int channels, VSCore* core)
+      : SoundStream({node}, 0, AV_SAMPLE_FMT_FLT, in.rate, 0, channels, in.samples, core), decoder_(in, channels) {
+    plan_.rate = {in.rate, 1};
+    plan_.inputs.push_back({0, false, plan_.rate, in.samples, 2048});  // (about a burst)
+    read_on_ = false;
+  }
+
+ private:
+  void get(void* dst, int64_t start, int count, Host& host) override {
+    decoder_.get(static_cast<float*>(dst), start, count, &host);
+  }
+  std::vector<lavfi::Span> missing(int64_t) const override { return {}; }  // (the decoder asks for all it needs)
+  lavfi::Plan plan() const override { return plan_; }
+  lavfi::Stats& stats() override { return stats_; }
+  // Two requests at different places take the window of the decoder from each other: each has to have all it needs in the end.
+  bool keep_taken() const override { return true; }
+
+  lavfi::BurstDecoder decoder_;
+  lavfi::Stats stats_;
 };
 
 // Arguments that were not given are left alone.
@@ -545,11 +794,14 @@ Function kFilter{"Filter", false}, kSource{"Source", false}, kFilterVk{"FilterVk
 void VS_CC create(const VSMap* in, VSMap* out, void* function, VSCore* core, const VSAPI* api) {
   vsapi = api;
   int err = 0;
-  const std::string graph = vsapi->mapGetData(in, "graph", 0, nullptr);
+  const char* text = vsapi->mapGetData(in, "graph", 0, &err);
+  const std::string graph = text ? text : "";
   const auto [name, on_vulkan] = *static_cast<const Function*>(function);
   try {
-    std::vector<Node> nodes;
+    if (!text) throw Error("the argument graph is missing");
+    std::vector<Node> nodes, sounds;
     for (int i = 0; i < vsapi->mapNumElements(in, "clips"); ++i) nodes.emplace_back(vsapi->mapGetNode(in, "clips", i, nullptr), FreeNode());
+    for (int i = 0; i < vsapi->mapNumElements(in, "audio"); ++i) sounds.emplace_back(vsapi->mapGetNode(in, "audio", i, nullptr), FreeNode());
 
     lavfi::Options opt;
     if (on_vulkan) opt.cache = 6;
@@ -574,15 +826,16 @@ void VS_CC create(const VSMap* in, VSMap* out, void* function, VSCore* core, con
 
     const lavfi::Shape shape = lavfi::shape_of(graph, opt.hw_device);
     if (shape.outputs.empty()) throw Error("the graph has no open output");
-    if (std::count(shape.outputs.begin(), shape.outputs.end(), AVMEDIA_TYPE_AUDIO))
-      throw Error("the graph gives sound: only pictures are supported under VapourSynth");
-    std::vector<lavfi::Clip> inputs(nodes.size());
+    std::vector<lavfi::Clip> inputs(std::max(nodes.size(), sounds.size()));
     for (size_t i = 0; i < nodes.size(); ++i) inputs[i].video = video_input(nodes[i], i, shape.reads_video, on_vulkan ? vulkan.get() : nullptr, gpu);
     std::vector<bool> single;  // clips of single fields
     for (size_t i = 0; i < nodes.size(); ++i) {
       int64_t v = 0;
       single.push_back(shape.reads_video && prop_int(vsapi->getFramePropertiesRO(wait_for(nodes[i].get(), 0).get()), "_Field", v));
     }
+    const size_t videos = nodes.size();
+    for (size_t i = 0; i < sounds.size(); ++i) inputs[i].audio = audio_input(sounds[i], videos + i);
+    nodes.insert(nodes.end(), sounds.begin(), sounds.end());
     const std::vector<lavfi::Fields> fields = lavfi::fields_of(graph, single);
     std::vector<AVPixelFormat> formats;
     if (on_vulkan) formats.push_back(AV_PIX_FMT_VULKAN);
@@ -590,18 +843,38 @@ void VS_CC create(const VSMap* in, VSMap* out, void* function, VSCore* core, con
 
     Host host{core};
     std::vector<std::unique_ptr<Stream>> streams;  // all of them before the first node: an error leaves nothing behind
+    const auto add = [&](std::unique_ptr<Stream> s, const std::string& what) {
+      if (log) s->log = log, s->log_number = log->add_filter(what);
+      streams.push_back(std::move(s));
+    };
+    AVRational fps{0, 1};
     for (size_t i = 0; i < shape.outputs.size(); ++i) {
+      if (shape.outputs[i] != AVMEDIA_TYPE_VIDEO) continue;
       auto engine = std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, formats, opt, &host);
+      if (!fps.num) fps = engine->fps();
       const std::string what = "video, " + engine->settings();
-      streams.push_back(std::make_unique<Stream>(std::move(engine), nodes, gpu, no_gpu, core));
-      if (!fields.empty()) streams.back()->fields = fields[std::min(i, fields.size() - 1)];
-      if (log) streams.back()->log = log, streams.back()->log_number = log->add_filter(what);
+      auto s = std::make_unique<VideoStream>(std::move(engine), nodes, videos, gpu, no_gpu, core);
+      if (!fields.empty()) s->fields = fields[std::min(i, fields.size() - 1)];
+      add(std::move(s), what);
     }
-    for (auto& s : streams) {
-      VSNode* node = s->node(name, core);
+    const size_t pictures = streams.size();
+    if (opt.frames > 0) {  // for the sound: as long as the picture
+      if (!pictures && !videos) throw Error("there is no picture: give the length with duration=seconds instead of frames");
+      if (!pictures) fps = inputs[0].video->fps;
+      av_reduce(&opt.duration.num, &opt.duration.den, opt.frames * fps.den, fps.num, INT_MAX);
+    }
+    const std::vector<AVSampleFormat> sample_formats{AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_FLT};
+    for (size_t i = 0; i < shape.outputs.size(); ++i) {
+      if (shape.outputs[i] != AVMEDIA_TYPE_AUDIO) continue;
+      auto engine = std::make_unique<lavfi::AudioEngine>(graph, static_cast<int>(i), inputs, sample_formats, opt, &host);
+      const std::string what = "audio, " + engine->settings();
+      add(std::make_unique<AudioStream>(std::move(engine), nodes, videos, core), what);
+    }
+    for (size_t i = 0; i < streams.size(); ++i) {
+      VSNode* node = streams[i]->node(name, core);
       if (!node) throw Error("VapourSynth did not accept the filter");
-      s.release();  // the node's
-      vsapi->mapConsumeNode(out, "clip", node, maAppend);
+      streams[i].release();  // the node's
+      vsapi->mapConsumeNode(out, i < pictures ? "clip" : "audio", node, maAppend);
     }
   } catch (const std::exception& e) {
     const char* hint = "";
@@ -611,6 +884,26 @@ void VS_CC create(const VSMap* in, VSMap* out, void* function, VSCore* core, con
       hint = "\n(FFmpeg does not convert Vulkan frames by itself: do the clips differ in format, _Matrix or _Range? Is a "
              "filter in the graph that does not work on Vulkan frames?)";
     vsapi->mapSetError(out, (std::string(name) + ": " + e.what() + hint).c_str());
+  }
+}
+
+void VS_CC create_decode(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* api) {
+  vsapi = api;
+  try {
+    const Node node(vsapi->mapGetNode(in, "audio", 0, nullptr), FreeNode());
+    int64_t channels = 8;
+    prop_int(in, "channels", channels);
+    if (channels < 1 || channels > 25) throw Error("channels must be 1 to 25");
+    const lavfi::AudioInput sound = audio_input(node, 0);
+    if (sound.channels != 2)
+      throw Error("the sound must have the 2 channels that carry the data together, not " + std::to_string(sound.channels) + " (std.ShuffleChannels)");
+    auto s = std::make_unique<DecodedStream>(node, sound, static_cast<int>(channels), core);
+    VSNode* result = s->node("DecodeFromPCM", core);
+    if (!result) throw Error("VapourSynth did not accept the filter");
+    s.release();  // the node's
+    vsapi->mapConsumeNode(out, "audio", result, maAppend);
+  } catch (const std::exception& e) {
+    vsapi->mapSetError(out, (std::string("DecodeFromPCM: ") + e.what()).c_str());
   }
 }
 
@@ -631,11 +924,14 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   api->configPlugin("com.emcodem.avslavfi", "lavfi", "FFmpeg filter graphs", VS_MAKE_VERSION(0, 1),
                     gpu_clips ? VS_MAKE_VERSION(4, 3) : VS_MAKE_VERSION(4, 0), 0, plugin);
 #define COMMON "frames:int:opt;count:int:opt;cache:int:opt;threads:int:opt;duration:float:opt;log:data:opt;"
-  api->registerFunction("Filter", "clips:vnode[];graph:data;preroll:int:opt;" COMMON, "clip:vnode[];", create, &kFilter, plugin);
-  api->registerFunction("Source", "graph:data;" COMMON, "clip:vnode[];", create, &kSource, plugin);
-  api->registerFunction("FilterVk", gpu_clips ? "clips:vnode[]:all;graph:data;preroll:int:opt;" COMMON : "clips:vnode[];graph:data;preroll:int:opt;" COMMON,
-                        gpu_clips ? "clip:vnode[]:all;" : "clip:vnode[];", create, &kFilterVk, plugin);
-  api->registerFunction("SourceVk", "graph:data;" COMMON, gpu_clips ? "clip:vnode[]:all;" : "clip:vnode[];", create, &kSourceVk, plugin);
+#define FILTER ":opt;graph:data:opt;preroll:int:opt;" COMMON "audio:anode[]:opt;"  // (Python wants no argument without a default after clips)
+  const char *plain = "clip:vnode[]:opt;audio:anode[]:opt;", *vulkan = gpu_clips ? "clip:vnode[]:all:opt;audio:anode[]:opt;" : plain;
+  api->registerFunction("Filter", "clips:vnode[]" FILTER, plain, create, &kFilter, plugin);
+  api->registerFunction("Source", "graph:data;" COMMON, plain, create, &kSource, plugin);
+  api->registerFunction("FilterVk", gpu_clips ? "clips:vnode[]:all" FILTER : "clips:vnode[]" FILTER, vulkan, create, &kFilterVk, plugin);
+  api->registerFunction("SourceVk", "graph:data;" COMMON, vulkan, create, &kSourceVk, plugin);
+#undef FILTER
 #undef COMMON
+  api->registerFunction("DecodeFromPCM", "audio:anode;channels:int:opt;", "audio:anode;", create_decode, nullptr, plugin);
   api->registerFunction("Version", "", "version:data;", version, nullptr, plugin);
 }

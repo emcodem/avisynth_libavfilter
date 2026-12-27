@@ -224,9 +224,10 @@ bool BurstDecoder::is_rest(Block& k, int64_t window, void* host) {
 // Leaves b without samples if that fails.
 void BurstDecoder::decode(Block& k, Burst& b, void* host) {
   if (b.tried) return;
+  const bool whole = b.at + b.payload <= k.limit && b.bits;
+  if (whole) need(b.at, b.at + b.payload, host);
   b.tried = true;
-  if (b.at + b.payload > k.limit || !b.bits) return;
-  need(b.at, b.at + b.payload, host);
+  if (!whole) return;
   if (!k.codec || k.codec->codec_id != b.type->codec) {
     k.codec.reset();
     const AVCodec* codec = avcodec_find_decoder(b.type->codec);
@@ -428,8 +429,8 @@ void BurstDecoder::make(Block& k, int64_t upto, void* host) {
       const int64_t step = after->at - b.at;
       after->continues = !b.samples.empty() && after->type->codec == b.type->codec && std::abs(step - b.span) <= kJitter;
       if (after->continues && b.span != b.count) {
-        b.span = step;
         decode(k, *after, host);  // (for the resampler)
+        b.span = step;
       }
     }
     const int64_t end = after ? std::min(b.at + b.span, after->at) : b.at + b.span;
