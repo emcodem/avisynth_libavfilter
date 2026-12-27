@@ -1,7 +1,7 @@
 # avslavfi: FFmpeg filter graphs in AviSynth+ and VapourSynth
 
 Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
-that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin, for video.
+that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin.
 
 ```
 LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
@@ -129,6 +129,8 @@ core.lavfi.Source("testsrc2=s=1920x1080:r=25", frames=500)
 core.lavfi.Filter(clip, "hqdn3d,unsharp")
 core.lavfi.Filter([a, b], "[0:v][1:v]overlay=10:20")
 c, d = core.lavfi.Filter(clip, "split[a][b];[a]hflip[c];[b]vflip[d]")
+sound = core.lavfi.Filter(audio=sound, graph="loudnorm=I=-23,aresample=48000")
+r = core.lavfi.Filter(clip, "[0:v]hqdn3d[v];[0:a]volume=0.5[a]", audio=sound)   # r["clip"], r["audio"]
 
 core.lavfi.FilterVk(clip.std.GPUUpload(), "bwdif_vulkan=1").std.GPUDownload()   # Vulkan filters on GPU frames, R82
 ```
@@ -136,7 +138,14 @@ core.lavfi.FilterVk(clip.std.GPUUpload(), "bwdif_vulkan=1").std.GPUDownload()   
 Tested with R81 and R82. Arguments, seeking and length are as described above; `Filter` is `Lavfi`, `Source` is `LavfiSource`,
 `Version` is `LavfiVersion`. `FilterVk` and `SourceVk` take the same arguments; the default of `cache` is 6.
 
-- No sound yet: a graph with a sound input or output gives an error.
+- **Sound** has nodes of its own in VapourSynth. `audio` takes one or several: `audio[i]` is `[i:a]` in the graph. Without
+  pictures `clips` can be left out. A graph that gives picture and sound returns a dict with `clip` and `audio`, otherwise the
+  result is a node or a list. What a graph does not make is not returned.
+  - 16 bit goes in as 16 bit, 17 to 32 bit as 32 bit, float as float; the output is 16 bit, 32 bit or float. At most 25 channels
+    come out.
+  - `frames` with sound means so many frames of the picture; without a picture use `duration`.
+  - `sound.lavfi.Filter(...)` does not work, because the first argument is `clips`: write `core.lavfi.Filter(audio=sound, ...)`.
+  - `core.lavfi.DecodeFromPCM(sound, channels=8)` is `LavfiDecodeFromPCM`, with 1 to 25 channels.
 - **GPU frames** (`FilterVk`, `SourceVk`): the graph works on Vulkan frames. GPU clips stay on the GPU, CPU clips are
   uploaded, both kinds can be mixed. An output that ends as Vulkan frames is a GPU clip (`gpu_resident`), one that ends with
   `hwdownload,format=...` a CPU clip. Example: [samples/14_vapoursynth_gpu.vpy](samples/14_vapoursynth_gpu.vpy).

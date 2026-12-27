@@ -5,7 +5,8 @@
 // for as long as it lasts when decoded; everything else is copied. The input is read and decoded along with the requests,
 // one burst ahead. The decoders start anew at fixed places, a little before each block of the output, so that it never
 // depends on the order of the requests.
-// Not thread-safe: one call at a time.
+// Not thread-safe: one call at a time. An input that has nothing yet can throw something that is not an Error: get() called
+// again goes on from there and gives the same samples.
 #pragma once
 
 #include "core/engine.h"
