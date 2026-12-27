@@ -1,6 +1,7 @@
 # field state of clip and frames after field filters (see TODO.md); run it in tests/out
 import subprocess
-P=r'LoadPlugin("C:\dev\avisynth_libavfilter\build\bin\avslavfi.dll")'
+import run_tests as t
+P=f'LoadPlugin("{t.PLUGIN}")'
 B='LavfiSource("testsrc2=s=320x240:r=25,format=yuv420p", frames=20)'
 C=[("source",B),("avs TFF",B+'.AssumeTFF()'),("avs BFF",B+'.AssumeBFF()'),
 ("avs SeparateFields (reference)",B+'.AssumeTFF().SeparateFields()'),
