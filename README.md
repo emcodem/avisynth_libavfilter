@@ -105,10 +105,15 @@ clip.Lavfi("hwupload,hflip_vulkan,hwdownload,format=yuv420p")               # th
 `LavfiVk` takes normal frames and the GPU token frames of mvtools (`CudaUpload()`, `CudaDeGrain`, ...). It gives token
 frames, or normal ones if the graph ends with `hwdownload,format=...`.
 
-- Token frames need mvtools2.dll or cudafilters.dll loaded in the script, with `mvtools_gpu.dll` of API version 44
-  (another version gives an error). The plugin uses the GPU that mvtools has chosen.
-- They hold Y and planar YUV 4:2:0, 4:2:2, 4:4:4 with 8 to 16 bit. For anything else convert at the end of the graph,
-  e.g. `libplacebo=format=yuv420p` (`scale_vulkan` converts from RGB only).
+- Token frames need mvtools2.dll or cudafilters.dll loaded in the script, from an mvtools whose `mvtools_gpu.dll` has the
+  public GPU interface (`mvgpu_frames.h`) in exactly version 0.2. With another one `LavfiVk` gives an error, unless the
+  graph ends with `hwdownload`. The plugin uses the GPU that mvtools has chosen.
+- Do not give the plugin token frames of an mvtools without this interface (such as the release of 2026-12-24): it
+  cannot recognise them, and the picture is wrong without an error. Put `CudaDownload()` in front.
+- They hold all planar formats that FFmpeg's Vulkan has here: Y and RGB with 8 to 16 bit or 32 bit float, YUV 4:2:0, 4:2:2
+  and 4:4:4 with 8 to 16 bit, YUV and RGB also with alpha. Not packed ones (RGB24, RGB32, YUY2): convert the clip before,
+  or at the end of the graph, e.g. `libplacebo=format=yuv420p` (`scale_vulkan` converts from RGB only).
+- mvtools' own filters take Y and YUV with 8 to 16 bit; `CudaUpload()` and `CudaDownload()` take every format.
 - FFmpeg does not convert Vulkan frames by itself: the clips of `overlay_vulkan` and the like need the same format,
   `_Matrix` and `_ColorRange`.
 - `cache` is 6 frames here. mvtools keeps the token frames in its own cache; what it drops is made again.
@@ -151,6 +156,6 @@ program that has loaded another `avfilter-12.dll` would give the plugin that one
 another FFmpeg>` checks this.
 
 `python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs an ffmpeg.exe with AviSynth
-support in PATH, and for the token frames the mvtools plugins in the folder `MVTOOLS_DIR`. `python tests\scrub.py` measures the time per jump.
+support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface. `python tests\scrub.py` measures the time per jump.
 
 The FFmpeg build is GPL v3: binaries distributed together with it have to follow that license.

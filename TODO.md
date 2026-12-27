@@ -41,9 +41,10 @@ Windows only so far. To do:
   cannot be guaranteed: pkg-config can ask for a minimum when building, the soname fixes the major version only, and
   filters, Vulkan and GPL parts depend on how the distribution built it. Then: check `avfilter_version()` when loading,
   with a clear error, and find out the lowest version that passes the tests.
-- GPU memory: file descriptors (OPAQUE_FD) instead of Windows handles in `src/gpu/vulkan.cpp`. Check who closes them and
-  whether mvtools takes them.
-- Finding the mvtools library (`src/gpu/mvtools_gpu.cpp`): `dlopen` / `dladdr`.
+- GPU memory: file descriptors (OPAQUE_FD) instead of Windows handles in `src/gpu/vulkan.cpp` and `src/gpu/mvtools.cpp`.
+  An import takes the descriptor over. Check whether mvtools' device has `VK_KHR_external_memory_fd`.
+- Finding the mvtools library (`src/gpu/mvtools.cpp`): `mvgpu_helper.hpp` does it with `dlopen` / `dladdr`; `read_mark` still asks
+  Windows whether the library is loaded.
 - CMake build without `build.cmd`, `tools/private_dlls.cpp` and the MSVC options; test hosts and paths in `tests`.
 
 ## VapourSynth
