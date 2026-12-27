@@ -65,6 +65,15 @@ Windows only so far. To do:
 - Finding the mvtools library (`src/gpu/mvtools_gpu.cpp`): `dlopen` / `dladdr`.
 - CMake build without `build.cmd`, `tools/private_dlls.cpp` and the MSVC options; test hosts and paths in `tests`.
 
+## VapourSynth
+
+Video on the CPU works since 2026-12-27. To do:
+
+- Token frames of mvtools (its `mvtools_vsbridge` uses them under VapourSynth), then VapourSynth's own GPU frames (R82).
+- Sound: audio nodes of their own, `LavfiDecodeFromPCM`.
+- Separated fields: the property `_Field` is not used, only `_FieldBased`.
+- Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
+
 ## Scope sample (`samples/LavfiScope.avsi`)
 
 UHD 50p HLG: 75 fps with the Vulkan shader on the 4060 box, 66 with `gpu=false` (PREFETCH.md). The minimum, maximum and average
@@ -76,5 +85,4 @@ of the planes, by AviSynth on the CPU, cost the shader version 18 fps.
   report it. `samples/LavfiScope.avsi` converts to 4:2:2 before.
 - `libplacebo` compiles its shaders again after every jump (about 180 ms) unless `shader_cache=<path prefix>` is set: the
   plugin could set it by itself.
-- VapourSynth: first on the CPU, then with its own GPU frames (R82).
 - A run from start to end is slower than ffmpeg.exe (`hqdn3d`, 300 frames: 2.2 s against 1.3 s); cause unknown.

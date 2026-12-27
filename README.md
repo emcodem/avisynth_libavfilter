@@ -1,7 +1,7 @@
-# avslavfi: FFmpeg filter graphs in AviSynth+
+# avslavfi: FFmpeg filter graphs in AviSynth+ and VapourSynth
 
 Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
-that share their frames on the GPU with mvtools. Planned: VapourSynth.
+that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin, for video.
 
 ```
 LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
@@ -104,6 +104,30 @@ frames, or normal ones if the graph ends with `hwdownload,format=...`.
 - `cache` is 6 frames here. mvtools keeps the token frames in its own cache; what it drops is made again.
 - FFmpeg N-130772: `gblur_vulkan` gives a wrong picture now and then when the GPU is busy, and with gray always, in
   ffmpeg.exe too. `avgblur_vulkan` does not show this.
+
+## VapourSynth
+
+```
+core.std.LoadPlugin(r"...\avslavfi.dll")
+
+core.lavfi.Source("testsrc2=s=1920x1080:r=25", frames=500)
+core.lavfi.Filter(clip, "hqdn3d,unsharp")
+core.lavfi.Filter([a, b], "[0:v][1:v]overlay=10:20")
+c, d = core.lavfi.Filter(clip, "split[a][b];[a]hflip[c];[b]vflip[d]")
+```
+
+Tested with R81 and R82. Arguments, seeking and length are as described above; `Filter` is `Lavfi`, `Source` is `LavfiSource`,
+`Version` is `LavfiVersion`.
+
+- No sound yet: a graph with a sound input or output gives an error.
+- No GPU frames: Vulkan filters work between `hwupload` and `hwdownload,format=...`.
+- Formats: Gray, YUV (4:2:0, 4:2:2, 4:4:4, with 8 bit also 4:1:1, 4:1:0, 4:4:0) and RGB with 8 to 16 bit, Gray and RGB in 32 bit
+  float. Not float YUV, nor half float. Alpha is dropped.
+- Clips have to keep one format and size.
+- Every filter runs at the same time as those before and after it, so four filters in four `Filter` calls are faster than in
+  one graph.
+
+`<python with VapourSynth> tests\vs_tests.py` compares it with ffmpeg.exe.
 
 ## Build and test
 
