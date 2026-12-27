@@ -108,8 +108,8 @@ frames, or normal ones if the graph ends with `hwdownload,format=...`.
 - Token frames need mvtools2.dll or cudafilters.dll loaded in the script, from an mvtools whose `mvtools_gpu.dll` has the
   public GPU interface (`mvgpu_frames.h`) in exactly version 0.2. With another one `LavfiVk` gives an error, unless the
   graph ends with `hwdownload`. The plugin uses the GPU that mvtools has chosen.
-- Do not give the plugin token frames of an mvtools without this interface (such as the release of 2026-12-24): it
-  cannot recognise them, and the picture is wrong without an error. Put `CudaDownload()` in front.
+- Token frames of an mvtools without this interface (such as the release of 2026-12-24), or with another version of it,
+  are refused with an error. Use the right mvtools, or put `CudaDownload()` in front.
 - They hold all planar formats that FFmpeg's Vulkan has here: Y and RGB with 8 to 16 bit or 32 bit float, YUV 4:2:0, 4:2:2
   and 4:4:4 with 8 to 16 bit, YUV and RGB also with alpha. Not packed ones (RGB24, RGB32, YUY2): convert the clip before,
   or at the end of the graph, e.g. `libplacebo=format=yuv420p` (`scale_vulkan` converts from RGB only).

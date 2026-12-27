@@ -67,6 +67,12 @@ not needed here: its bridge converts GPU frames of R82 itself. To do:
 - Sound: the properties of the input's sound frames are not passed on. Only what filters measure comes out as properties.
 - Not tested: versions before R81, Linux, scripts with `FrameEval` that make filters while running.
 
+## GPU token frames of mvtools
+
+- Only the public interface is supported, now in exactly version 0.2. The first version for users is still open (maybe
+  0.3): then replace `third_party/mvtools` by the files of that version, adapt `src/gpu/mvtools.cpp` where needed, and
+  change the number in README.md. The error texts take it from the header. From 1.0 on newer libraries work too.
+
 ## Scope sample (`samples/LavfiScope.avsi`)
 
 UHD 50p HLG: 75 fps with the Vulkan shader on the 4060 box, 66 with `gpu=false` (PREFETCH.md). The minimum, maximum and average

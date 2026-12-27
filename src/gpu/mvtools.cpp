@@ -17,6 +17,19 @@ extern "C" {
 
 namespace lavfi {
 
+namespace {
+
+const std::string kNeeded = "an mvtools with the public GPU interface " + std::to_string(MVGPU_VERSION >> 16) + "." +
+                            std::to_string(MVGPU_VERSION & 0xffff);
+
+// The mark of every mvtools so far, also of those without the public interface, begins with these bytes. Only to refuse
+// such a frame: the rest of the mark is private.
+bool begins_like_mark(const void* row, size_t bytes) {
+  return bytes >= 72 && !std::memcmp(row, "MVCUDATK", 8);  // (72: the whole mark)
+}
+
+}  // namespace
+
 const MvgpuApi* find_mvtools(std::string* why) {
   static std::mutex m;
   static std::atomic<const MvgpuApi*> api{nullptr};
@@ -31,7 +44,7 @@ const MvgpuApi* find_mvtools(std::string* why) {
 const MvgpuApi& mvtools() {
   std::string why;
   const MvgpuApi* a = find_mvtools(&why);
-  if (!a) throw Error("GPU token frames need the mvtools GPU library: " + why);
+  if (!a) throw Error("GPU token frames need " + kNeeded + ": " + why);
   return *a;
 }
 
@@ -48,8 +61,13 @@ bool mvtools_gpu(GpuId& id) {
 bool read_mark(const void* row, size_t bytes, MvgpuFrame& f) {
   // (no library in the process: nobody can have made such a frame)
   if (!GetModuleHandleW(L"mvtools_gpu.dll")) return false;
-  const MvgpuApi* a = find_mvtools();
-  if (!a) return false;
+  std::string why;
+  const MvgpuApi* a = find_mvtools(&why);
+  if (!a) {
+    if (!begins_like_mark(row, bytes)) return false;
+    throw Error("an input frame is a GPU frame of an mvtools that is not supported (" + why + "). Use " + kNeeded +
+                ", or put CudaDownload() before this filter");
+  }
   const int r = a->frame_read(row, bytes, &f);
   if (r == MVGPU_E_UNKNOWN) throw Error("an input frame is a GPU frame of an unknown version of mvtools");
   return r == 1;

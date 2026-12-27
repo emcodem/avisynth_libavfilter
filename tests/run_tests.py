@@ -647,6 +647,12 @@ if not public_api(MVT):
 if (OLD_MVT / "mvtools2.dll").exists():
     CASES.update({
         "err_vk_old_mvtools": lambda n: error(n, load_mvtools(OLD_MVT) + src("yuv420p") + '.LavfiVk("hflip_vulkan")', "mvtools_gpu is too old"),
+        # its token frames: refused, not taken for a picture
+        **{f"err_vk_old_token_{k}": lambda n, f=f, g=g: error(n, load_mvtools(OLD_MVT) + src(f) + ".CudaUpload()." + g, "is not supported (this mvtools_gpu is too old")
+           for k, f, g in (("vk", "yuv420p", 'LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")'), ("cpu", "yuv420p", 'Lavfi("hflip")'),
+                           ("16bit", "yuv420p16le", 'Lavfi("hflip")'))},
+        "vk_old_download": lambda n: None if (g := avs(n, load_mvtools(OLD_MVT) + src("yuv420p") + '.CudaUpload().CudaDownload().Lavfi("hflip")'))[1]
+                           == ref(n, "yuv420p", "hflip", ONE, "yuv420p") else g[2] or "wrong pictures",
         "vk_old_mvtools": lambda n: None if (g := avs(n, load_mvtools(OLD_MVT) + src("yuv420p") + '.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")'))[1]
                           == ref(n, "yuv420p", "hflip", ONE, "yuv420p") else g[2] or "wrong pictures",
     })
