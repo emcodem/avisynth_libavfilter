@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(avs_lavfi VERSION 0.1.0 LANGUAGES CXX)
+project(avs_lavfi VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT MINGW)
   message(FATAL_ERROR "gcc (mingw-w64, UCRT) is needed, of the version of tools/ffmpeg/build.sh's image: use build.cmd")
