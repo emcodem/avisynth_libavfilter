@@ -24,7 +24,7 @@ the state of clip and frames. Tests: `field_*`.
 
 ## Prefetch
 
-- Skipped frames on an overloaded PC: `pf_sparse_12` (`SelectEvery(12, 1)`, two filters with a memory) gave wrong frames once in 45 runs
+- Skipped frames on an overloaded PC: `pf_sparse_12` (`SelectEvery(12, 1)`, two filters with a memory) gave wrong frames in about 1 of 100 runs
   on two cores with `Prefetch(24)`. A thread that starts very late asks for the first frame when the others are far ahead.
 Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. Measurements and plan: [PREFETCH.md](PREFETCH.md).
 
