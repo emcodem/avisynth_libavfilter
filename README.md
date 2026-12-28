@@ -3,11 +3,12 @@
 Runs any FFmpeg filter chain from an AviSynth+ script. Video, audio, and Vulkan filters
 that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth](#vapoursynth) plugin.
 
-**Install:** unpack the zip of a [release](https://github.com/emcodem/avisynth_libavfilter/releases) into a folder and load `avslavfi.dll`
-from there. The `avs_*.dll` files (FFmpeg) have to stay next to it. Windows, 64 bit.
+**Install:** load `avslavfi.dll` from the zip of a [release](https://github.com/emcodem/avisynth_libavfilter/releases). It is one file with
+FFmpeg in it and does not touch an FFmpeg that is installed or that your program brings along. Windows, 64 bit; AviSynth+ 3.7.4 or newer,
+or VapourSynth R81 or newer.
 
 ```
-LoadPlugin("...\avslavfi.dll")            # the avs_*.dll files have to be in the same folder
+LoadPlugin("...\avslavfi.dll")
 
 LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)     # no input
 clip.Lavfi("hqdn3d,unsharp")                             # one input
@@ -162,17 +163,18 @@ Tested with R81 and R82. Arguments, seeking and length are as described above; `
 
 ## Build and test
 
-`build.cmd` (Visual Studio Build Tools, headers of the Vulkan SDK) downloads the newest GPL build of FFmpeg master and makes `build\bin`.
-`build.cmd -DFFMPEG_ROOT=<folder>` uses another shared build. For a newer FFmpeg delete `deps` and build again.
+`build.cmd` makes `build\bin\avslavfi.dll`. It needs nothing installed: gcc with cmake ([WinLibs](https://winlibs.com)) and FFmpeg as static
+libraries are downloaded into `deps`. Visual Studio cannot link these libraries.
 
-The build gives the FFmpeg DLLs names of their own (`avs_avfilter-12.dll`, ...; `tools/private_dlls.cpp`). Otherwise a
-program that has loaded another `avfilter-12.dll` would give the plugin that one. `python tests\dll_clash.py <folder with
-another FFmpeg>` checks this.
+`tools/ffmpeg/build.sh` makes the FFmpeg package, for a newer FFmpeg or other options (Linux with podman or docker, a few minutes). It uses
+the build image of [BtbN](https://github.com/BtbN/FFmpeg-Builds), so all their filters are there. `build.cmd -DFFMPEG_ROOT=<folder>` builds with it.
 
-`python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs an ffmpeg.exe with AviSynth
-support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface. `python tests\scrub.py` measures the time per jump.
+`python tests\dll_clash.py <folder with another FFmpeg>` checks that another FFmpeg in the same program does not matter.
+
+`python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs the `ffmpeg.exe` of the same FFmpeg
+(`REF_FFMPEG`, or in `deps\ffmpeg-src\bin`; BtbN has builds of every day), an ffmpeg.exe with AviSynth support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface. `python tests\scrub.py` measures the time per jump.
 
 ## Licence
 
-GPL v3 or later, see [LICENSE](LICENSE). The FFmpeg DLLs in a release are a GPL v3 build by [BtbN](https://github.com/BtbN/FFmpeg-Builds);
-`FFMPEG.txt` in the release says which one and where its source is. The headers in `third_party` keep the licences of their projects.
+GPL v3 or later, see [LICENSE](LICENSE). The FFmpeg in the DLL is built with GPL v3 parts such as x264 and x265; [FFMPEG.md](FFMPEG.md) says
+which version it is and where all sources are. The headers in `third_party` keep the licences of their projects.

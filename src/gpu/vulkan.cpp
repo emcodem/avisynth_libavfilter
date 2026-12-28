@@ -9,7 +9,7 @@ extern "C" {
 #include <mutex>
 #include <vector>
 
-#pragma warning(disable : 4996)  // lock_queue: deprecated, but needed as long as FFmpeg has it
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"  // lock_queue: deprecated, but needed as long as FFmpeg has it
 
 namespace lavfi {
 

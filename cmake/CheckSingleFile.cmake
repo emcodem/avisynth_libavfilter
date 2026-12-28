@@ -1,0 +1,13 @@
+# Stops the build when PLUGIN needs a DLL that is not a part of Windows.
+execute_process(COMMAND "${OBJDUMP}" -p "${PLUGIN}" OUTPUT_VARIABLE _out RESULT_VARIABLE _result)
+string(REGEX MATCHALL "DLL Name: [^\r\n]+" _deps "${_out}")
+if(NOT _result EQUAL 0 OR NOT _deps)
+  message(FATAL_ERROR "Cannot read the imports of ${PLUGIN}")
+endif()
+foreach(_dep IN LISTS _deps)
+  string(REPLACE "DLL Name: " "" _dep "${_dep}")
+  string(TOLOWER "${_dep}" _name)
+  if(NOT _name MATCHES "^api-ms-win-" AND NOT EXISTS "$ENV{SystemRoot}/System32/${_name}")
+    message(FATAL_ERROR "${PLUGIN} is not a single file: it needs ${_dep}")
+  endif()
+endforeach()

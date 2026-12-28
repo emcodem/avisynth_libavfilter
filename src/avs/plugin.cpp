@@ -5,8 +5,7 @@
 //
 // The k-th open video output and the k-th open audio output of a graph make the k-th clip. A graph with one output of a
 // type gives it to every clip; without any, the picture / sound of the first input clip passes through.
-#include <avisynth.h>
-
+#include "avs/capi.h"
 #include "core/decode.h"
 #include "core/engine.h"
 #include "core/fields.h"
@@ -36,12 +35,36 @@ extern "C" {
 #include <utility>
 #include <vector>
 
-const AVS_Linkage* AVS_linkage = nullptr;
+namespace avs {
+Api api;
+bool Api::load(const void* caller) {
+  HMODULE m = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          static_cast<const wchar_t*>(caller), &m) ||
+      !GetProcAddress(m, "avs_add_function"))
+    m = GetModuleHandleW(L"avisynth.dll");
+  if (!m) return false;
+  bool all = true;
+#define F(n) n = reinterpret_cast<n##_func>(reinterpret_cast<void*>(GetProcAddress(m, #n)));
+  LAVFI_AVS_FUNCTIONS(F)
+  LAVFI_AVS_NEWER_FUNCTIONS(F)
+#undef F
+#define F(n) all = all && n;
+  LAVFI_AVS_FUNCTIONS(F)
+#undef F
+  return all;
+}
+}  // namespace avs
 
 namespace {
 
 using lavfi::Error;
 using lavfi::FramePtr;
+using PClip = avs::Clip;
+using PVideoFrame = avs::Frame;
+using avs::Env;
+using avs::HostError;
+using avs::VideoInfo;
 
 struct Format {
   int avs;
@@ -49,33 +72,33 @@ struct Format {
 };
 // the first entry of an FFmpeg format is the one its output gets
 constexpr Format kFormats[] = {
-    {VideoInfo::CS_YV12, AV_PIX_FMT_YUV420P},           {VideoInfo::CS_I420, AV_PIX_FMT_YUV420P},
-    {VideoInfo::CS_YV16, AV_PIX_FMT_YUV422P},           {VideoInfo::CS_YV24, AV_PIX_FMT_YUV444P},
-    {VideoInfo::CS_YV411, AV_PIX_FMT_YUV411P},          {VideoInfo::CS_Y8, AV_PIX_FMT_GRAY8},
-    {VideoInfo::CS_YUV420P10, AV_PIX_FMT_YUV420P10LE},  {VideoInfo::CS_YUV422P10, AV_PIX_FMT_YUV422P10LE},
-    {VideoInfo::CS_YUV444P10, AV_PIX_FMT_YUV444P10LE},  {VideoInfo::CS_Y10, AV_PIX_FMT_GRAY10LE},
-    {VideoInfo::CS_YUV420P12, AV_PIX_FMT_YUV420P12LE},  {VideoInfo::CS_YUV422P12, AV_PIX_FMT_YUV422P12LE},
-    {VideoInfo::CS_YUV444P12, AV_PIX_FMT_YUV444P12LE},  {VideoInfo::CS_Y12, AV_PIX_FMT_GRAY12LE},
-    {VideoInfo::CS_YUV420P14, AV_PIX_FMT_YUV420P14LE},  {VideoInfo::CS_YUV422P14, AV_PIX_FMT_YUV422P14LE},
-    {VideoInfo::CS_YUV444P14, AV_PIX_FMT_YUV444P14LE},  {VideoInfo::CS_Y14, AV_PIX_FMT_GRAY14LE},
-    {VideoInfo::CS_YUV420P16, AV_PIX_FMT_YUV420P16LE},  {VideoInfo::CS_YUV422P16, AV_PIX_FMT_YUV422P16LE},
-    {VideoInfo::CS_YUV444P16, AV_PIX_FMT_YUV444P16LE},  {VideoInfo::CS_Y16, AV_PIX_FMT_GRAY16LE},
-    {VideoInfo::CS_Y32, AV_PIX_FMT_GRAYF32LE},
-    {VideoInfo::CS_YUVA420, AV_PIX_FMT_YUVA420P},       {VideoInfo::CS_YUVA422, AV_PIX_FMT_YUVA422P},
-    {VideoInfo::CS_YUVA444, AV_PIX_FMT_YUVA444P},       {VideoInfo::CS_YUVA420P10, AV_PIX_FMT_YUVA420P10LE},
-    {VideoInfo::CS_YUVA422P10, AV_PIX_FMT_YUVA422P10LE}, {VideoInfo::CS_YUVA444P10, AV_PIX_FMT_YUVA444P10LE},
-    {VideoInfo::CS_YUVA422P12, AV_PIX_FMT_YUVA422P12LE}, {VideoInfo::CS_YUVA444P12, AV_PIX_FMT_YUVA444P12LE},
-    {VideoInfo::CS_YUVA420P16, AV_PIX_FMT_YUVA420P16LE}, {VideoInfo::CS_YUVA422P16, AV_PIX_FMT_YUVA422P16LE},
-    {VideoInfo::CS_YUVA444P16, AV_PIX_FMT_YUVA444P16LE},
-    {VideoInfo::CS_RGBP8, AV_PIX_FMT_GBRP},             {VideoInfo::CS_RGBP10, AV_PIX_FMT_GBRP10LE},
-    {VideoInfo::CS_RGBP12, AV_PIX_FMT_GBRP12LE},        {VideoInfo::CS_RGBP14, AV_PIX_FMT_GBRP14LE},
-    {VideoInfo::CS_RGBP16, AV_PIX_FMT_GBRP16LE},        {VideoInfo::CS_RGBPS, AV_PIX_FMT_GBRPF32LE},
-    {VideoInfo::CS_RGBAP8, AV_PIX_FMT_GBRAP},           {VideoInfo::CS_RGBAP10, AV_PIX_FMT_GBRAP10LE},
-    {VideoInfo::CS_RGBAP12, AV_PIX_FMT_GBRAP12LE},      {VideoInfo::CS_RGBAP14, AV_PIX_FMT_GBRAP14LE},
-    {VideoInfo::CS_RGBAP16, AV_PIX_FMT_GBRAP16LE},      {VideoInfo::CS_RGBAPS, AV_PIX_FMT_GBRAPF32LE},
-    {VideoInfo::CS_BGR24, AV_PIX_FMT_BGR24},            {VideoInfo::CS_BGR32, AV_PIX_FMT_BGRA},
-    {VideoInfo::CS_BGR48, AV_PIX_FMT_BGR48LE},          {VideoInfo::CS_BGR64, AV_PIX_FMT_BGRA64LE},
-    {VideoInfo::CS_YUY2, AV_PIX_FMT_YUYV422},
+    {AVS_CS_YV12, AV_PIX_FMT_YUV420P},           {AVS_CS_I420, AV_PIX_FMT_YUV420P},
+    {AVS_CS_YV16, AV_PIX_FMT_YUV422P},           {AVS_CS_YV24, AV_PIX_FMT_YUV444P},
+    {AVS_CS_YV411, AV_PIX_FMT_YUV411P},          {AVS_CS_Y8, AV_PIX_FMT_GRAY8},
+    {AVS_CS_YUV420P10, AV_PIX_FMT_YUV420P10LE},  {AVS_CS_YUV422P10, AV_PIX_FMT_YUV422P10LE},
+    {AVS_CS_YUV444P10, AV_PIX_FMT_YUV444P10LE},  {AVS_CS_Y10, AV_PIX_FMT_GRAY10LE},
+    {AVS_CS_YUV420P12, AV_PIX_FMT_YUV420P12LE},  {AVS_CS_YUV422P12, AV_PIX_FMT_YUV422P12LE},
+    {AVS_CS_YUV444P12, AV_PIX_FMT_YUV444P12LE},  {AVS_CS_Y12, AV_PIX_FMT_GRAY12LE},
+    {AVS_CS_YUV420P14, AV_PIX_FMT_YUV420P14LE},  {AVS_CS_YUV422P14, AV_PIX_FMT_YUV422P14LE},
+    {AVS_CS_YUV444P14, AV_PIX_FMT_YUV444P14LE},  {AVS_CS_Y14, AV_PIX_FMT_GRAY14LE},
+    {AVS_CS_YUV420P16, AV_PIX_FMT_YUV420P16LE},  {AVS_CS_YUV422P16, AV_PIX_FMT_YUV422P16LE},
+    {AVS_CS_YUV444P16, AV_PIX_FMT_YUV444P16LE},  {AVS_CS_Y16, AV_PIX_FMT_GRAY16LE},
+    {AVS_CS_Y32, AV_PIX_FMT_GRAYF32LE},
+    {AVS_CS_YUVA420, AV_PIX_FMT_YUVA420P},       {AVS_CS_YUVA422, AV_PIX_FMT_YUVA422P},
+    {AVS_CS_YUVA444, AV_PIX_FMT_YUVA444P},       {AVS_CS_YUVA420P10, AV_PIX_FMT_YUVA420P10LE},
+    {AVS_CS_YUVA422P10, AV_PIX_FMT_YUVA422P10LE}, {AVS_CS_YUVA444P10, AV_PIX_FMT_YUVA444P10LE},
+    {AVS_CS_YUVA422P12, AV_PIX_FMT_YUVA422P12LE}, {AVS_CS_YUVA444P12, AV_PIX_FMT_YUVA444P12LE},
+    {AVS_CS_YUVA420P16, AV_PIX_FMT_YUVA420P16LE}, {AVS_CS_YUVA422P16, AV_PIX_FMT_YUVA422P16LE},
+    {AVS_CS_YUVA444P16, AV_PIX_FMT_YUVA444P16LE},
+    {AVS_CS_RGBP, AV_PIX_FMT_GBRP},             {AVS_CS_RGBP10, AV_PIX_FMT_GBRP10LE},
+    {AVS_CS_RGBP12, AV_PIX_FMT_GBRP12LE},        {AVS_CS_RGBP14, AV_PIX_FMT_GBRP14LE},
+    {AVS_CS_RGBP16, AV_PIX_FMT_GBRP16LE},        {AVS_CS_RGBPS, AV_PIX_FMT_GBRPF32LE},
+    {AVS_CS_RGBAP, AV_PIX_FMT_GBRAP},           {AVS_CS_RGBAP10, AV_PIX_FMT_GBRAP10LE},
+    {AVS_CS_RGBAP12, AV_PIX_FMT_GBRAP12LE},      {AVS_CS_RGBAP14, AV_PIX_FMT_GBRAP14LE},
+    {AVS_CS_RGBAP16, AV_PIX_FMT_GBRAP16LE},      {AVS_CS_RGBAPS, AV_PIX_FMT_GBRAPF32LE},
+    {AVS_CS_BGR24, AV_PIX_FMT_BGR24},            {AVS_CS_BGR32, AV_PIX_FMT_BGRA},
+    {AVS_CS_BGR48, AV_PIX_FMT_BGR48LE},          {AVS_CS_BGR64, AV_PIX_FMT_BGRA64LE},
+    {AVS_CS_YUY2, AV_PIX_FMT_YUYV422},
 };
 
 struct Planes {
@@ -84,9 +107,9 @@ struct Planes {
   bool bottom_up;  // interleaved RGB
 };
 Planes planes_of(const VideoInfo& vi) {
-  if (!vi.IsPlanar()) return {1, {DEFAULT_PLANE}, vi.IsRGB()};
-  if (vi.IsRGB()) return {vi.NumComponents(), {PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A}, false};
-  return {vi.NumComponents(), {PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A}, false};
+  if (!vi.IsPlanar()) return {1, {AVS_DEFAULT_PLANE}, vi.IsRGB()};
+  if (vi.IsRGB()) return {vi.NumComponents(), {AVS_PLANAR_G, AVS_PLANAR_B, AVS_PLANAR_R, AVS_PLANAR_A}, false};
+  return {vi.NumComponents(), {AVS_PLANAR_Y, AVS_PLANAR_U, AVS_PLANAR_V, AVS_PLANAR_A}, false};
 }
 
 constexpr int kAlign = 64;  // what FFmpeg's SIMD code may expect of planes and strides
@@ -100,9 +123,9 @@ AVBufferRef* hold(const PVideoFrame& f, const BYTE* data, size_t size) {
   return b;
 }
 
-bool prop_int(const AVSMap* m, const char* key, int64_t& v, IScriptEnvironment* env) {
+bool prop_int(const AVS_Map* m, const char* key, int64_t& v, const Env& env) {
   int err = 0;
-  const int64_t x = env->propGetInt(m, key, 0, &err);
+  const int64_t x = avs::api.avs_prop_get_int(env.c(), m, key, 0, &err);
   if (!err) v = x;
   return !err;
 }
@@ -110,19 +133,19 @@ bool prop_int(const AVSMap* m, const char* key, int64_t& v, IScriptEnvironment* 
 const int64_t kTag = 0x4956414C;  // marks our AVFrame::opaque_ref
 
 // the plane with mvtools' mark
-int mark_plane(const VideoInfo& vi) { return !vi.IsPlanar() ? DEFAULT_PLANE : vi.IsRGB() ? PLANAR_R : PLANAR_Y; }
+int mark_plane(const VideoInfo& vi) { return !vi.IsPlanar() ? AVS_DEFAULT_PLANE : vi.IsRGB() ? AVS_PLANAR_R : AVS_PLANAR_Y; }
 
 bool is_token(const PVideoFrame& f, const VideoInfo& vi, MvgpuFrame& t) {
   const int p = mark_plane(vi);
-  return lavfi::read_mark(f->GetReadPtr(p), static_cast<size_t>(f->GetRowSize(p)), t);
+  return lavfi::read_mark(f.GetReadPtr(p), static_cast<size_t>(f.GetRowSize(p)), t);
 }
 
 // what an AviSynth frame says besides its pixels
-void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
+void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, const Env& env) {
   // travels with the frame through the graph: the output frame takes over the other properties of its source
   if (!(f->opaque_ref = hold(src, reinterpret_cast<const BYTE*>(&kTag), sizeof(kTag)))) throw Error("out of memory");
 
-  const AVSMap* m = env->getFramePropsRO(src);
+  const AVS_Map* m = avs::api.avs_get_frame_props_ro(env.c(), src.c());
   int64_t v = 0;
   if (prop_int(m, "_Primaries", v, env)) f->color_primaries = static_cast<AVColorPrimaries>(v);
   if (prop_int(m, "_Transfer", v, env)) f->color_trc = static_cast<AVColorTransferCharacteristic>(v);
@@ -130,7 +153,7 @@ void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const Video
   // _FieldBased: 0 progressive, 1 bottom field first, 2 top field first. Without it, a clip with a parity is interlaced.
   // With 0 the parity still says which field comes first (separatefields wants to know); bottom field first is no
   // different from no parity then. A single field is progressive for FFmpeg; the flag says whether it is a top field.
-  bool top = clip->GetParity(n), interlaced = false;
+  bool top = clip.GetParity(n), interlaced = false;
   if (!vi.IsFieldBased()) {
     if (!prop_int(m, "_FieldBased", v, env))
       interlaced = top || vi.IsBFF();
@@ -142,7 +165,7 @@ void describe(AVFrame* f, const PVideoFrame& src, const PClip& clip, const Video
 }
 
 FramePtr wrap(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
-              IScriptEnvironment* env) {
+              const Env& env) {
   FramePtr f(av_frame_alloc());
   if (!f) throw Error("out of memory");
   f->format = fmt;
@@ -152,19 +175,19 @@ FramePtr wrap(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AV
   const Planes pl = planes_of(vi);
   bool direct = !pl.bottom_up;  // FFmpeg reads AviSynth's memory in place
   for (int p = 0; p < pl.count; ++p)
-    direct = direct && !(reinterpret_cast<uintptr_t>(src->GetReadPtr(pl.id[p])) % kAlign) &&
-             !(src->GetPitch(pl.id[p]) % kAlign);
+    direct = direct && !(reinterpret_cast<uintptr_t>(src.GetReadPtr(pl.id[p])) % kAlign) &&
+             !(src.GetPitch(pl.id[p]) % kAlign);
   if (!direct && av_frame_get_buffer(f.get(), 0) < 0) throw Error("out of memory");
   for (int p = 0; p < pl.count; ++p) {
-    const BYTE* s = src->GetReadPtr(pl.id[p]);
-    const int pitch = src->GetPitch(pl.id[p]), rows = src->GetHeight(pl.id[p]);
+    const BYTE* s = src.GetReadPtr(pl.id[p]);
+    const int pitch = src.GetPitch(pl.id[p]), rows = src.GetHeight(pl.id[p]);
     if (direct) {
       f->data[p] = const_cast<BYTE*>(s);
       f->linesize[p] = pitch;
       if (!(f->buf[p] = hold(src, s, static_cast<size_t>(pitch) * rows))) throw Error("out of memory");
     } else {
-      env->BitBlt(f->data[p], f->linesize[p], pl.bottom_up ? s + static_cast<ptrdiff_t>(pitch) * (rows - 1) : s,
-                  pl.bottom_up ? -pitch : pitch, src->GetRowSize(pl.id[p]), rows);
+      avs::api.avs_bit_blt(env.c(), f->data[p], f->linesize[p], pl.bottom_up ? s + static_cast<ptrdiff_t>(pitch) * (rows - 1) : s,
+                  pl.bottom_up ? -pitch : pitch, src.GetRowSize(pl.id[p]), rows);
     }
   }
   describe(f.get(), src, clip, vi, n, env);
@@ -195,14 +218,14 @@ class ReadyFrames {
 
 // the `host` of the engines
 struct Host {
-  IScriptEnvironment* env;
+  const Env& env;
   ReadyFrames* ready = nullptr;
 
   FramePtr take(size_t index, int64_t n) const { return ready ? ready->take({index, n}) : nullptr; }
 };
 
 FramePtr to_ffmpeg(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, AVPixelFormat fmt, int n,
-                   IScriptEnvironment* env) {
+                   const Env& env) {
   MvgpuFrame h;
   if (is_token(src, vi, h))
     throw Error("an input clip has GPU token frames: use LavfiVk, or put CudaDownload() in front of Lavfi");
@@ -210,31 +233,30 @@ FramePtr to_ffmpeg(const PVideoFrame& src, const PClip& clip, const VideoInfo& v
 }
 
 // token: write only this mark instead of pixels
-PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const MvgpuFrame* token, IScriptEnvironment* env) {
+PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const MvgpuFrame* token, const Env& env) {
   const PVideoFrame* origin = nullptr;
   if (f->opaque_ref && f->opaque_ref->data == reinterpret_cast<const uint8_t*>(&kTag))
     origin = static_cast<const PVideoFrame*>(av_buffer_get_opaque(f->opaque_ref));
-  PVideoFrame source = origin ? *origin : PVideoFrame();
-  PVideoFrame dst = origin ? env->NewVideoFrameP(vi, &source) : env->NewVideoFrame(vi);
+  PVideoFrame dst = avs::new_frame(vi, origin, env);
   const Planes pl = planes_of(vi);
   if (token) {
     const int p = mark_plane(vi);
-    if (lavfi::mvtools().frame_write(dst->GetWritePtr(p), static_cast<size_t>(dst->GetRowSize(p)), token))
+    if (lavfi::mvtools().frame_write(dst.GetWritePtr(p), static_cast<size_t>(dst.GetRowSize(p)), token))
       throw Error("the frame cannot hold mvtools' mark");
   }
   for (int p = 0; p < pl.count && !token; ++p) {
-    BYTE* d = dst->GetWritePtr(pl.id[p]);
-    const int pitch = dst->GetPitch(pl.id[p]), rows = dst->GetHeight(pl.id[p]);
-    env->BitBlt(pl.bottom_up ? d + static_cast<ptrdiff_t>(pitch) * (rows - 1) : d, pl.bottom_up ? -pitch : pitch,
-                f->data[p], f->linesize[p], dst->GetRowSize(pl.id[p]), rows);
+    BYTE* d = dst.GetWritePtr(pl.id[p]);
+    const int pitch = dst.GetPitch(pl.id[p]), rows = dst.GetHeight(pl.id[p]);
+    avs::api.avs_bit_blt(env.c(), pl.bottom_up ? d + static_cast<ptrdiff_t>(pitch) * (rows - 1) : d, pl.bottom_up ? -pitch : pitch,
+                f->data[p], f->linesize[p], dst.GetRowSize(pl.id[p]), rows);
   }
 
-  AVSMap* m = env->getFramePropsRW(dst);
+  AVS_Map* m = avs::api.avs_get_frame_props_rw(env.c(), dst.c());
   const auto set = [&](const char* key, bool known, int64_t v) {
     if (known)
-      env->propSetInt(m, key, v, AVSPropAppendMode::PROPAPPENDMODE_REPLACE);
+      avs::api.avs_prop_set_int(env.c(), m, key, v, AVS_PROPAPPENDMODE_REPLACE);
     else
-      env->propDeleteKey(m, key);
+      avs::api.avs_prop_delete_key(env.c(), m, key);
   };
   set("_Matrix", f->colorspace != AVCOL_SPC_UNSPECIFIED, f->colorspace);
   set("_Primaries", f->color_primaries != AVCOL_PRI_UNSPECIFIED && f->color_primaries, f->color_primaries);
@@ -255,7 +277,7 @@ PVideoFrame to_avs(const AVFrame* f, const VideoInfo& vi, const MvgpuFrame* toke
     for (char& c : key)
       if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = '_';
     if (key.empty() || (key[0] >= '0' && key[0] <= '9')) key.insert(0, "_");
-    env->propSetData(m, key.c_str(), e->value, -1, AVSPropAppendMode::PROPAPPENDMODE_REPLACE);
+    avs::api.avs_prop_set_data(env.c(), m, key.c_str(), e->value, -1, AVS_PROPAPPENDMODE_REPLACE);
   }
   return dst;
 }
@@ -265,10 +287,10 @@ struct SampleFormat {
   AVSampleFormat av;
 };
 constexpr SampleFormat kSampleFormats[] = {
-    {SAMPLE_INT16, AV_SAMPLE_FMT_S16},
-    {SAMPLE_INT32, AV_SAMPLE_FMT_S32},
-    {SAMPLE_FLOAT, AV_SAMPLE_FMT_FLT},
-    {SAMPLE_INT8, AV_SAMPLE_FMT_U8},
+    {AVS_SAMPLE_INT16, AV_SAMPLE_FMT_S16},
+    {AVS_SAMPLE_INT32, AV_SAMPLE_FMT_S32},
+    {AVS_SAMPLE_FLOAT, AV_SAMPLE_FMT_FLT},
+    {AVS_SAMPLE_INT8, AV_SAMPLE_FMT_U8},
 };
 
 // The frames of a clip as Vulkan frames; shared by the outputs of a graph.
@@ -277,13 +299,13 @@ class VulkanReader {
   VulkanReader(std::shared_ptr<lavfi::VulkanDevice> dev, AVPixelFormat fmt, int width, int height)
       : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height),
         frames(dev_->frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
-  FramePtr read(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, IScriptEnvironment* env) {
+  FramePtr read(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, const Env& env) {
     MvgpuFrame h;
     const bool token = is_token(src, vi, h);
     std::unique_lock<std::mutex> l(m_);  // one at a time; other requests can run the graph meanwhile
     if (!token) return lavfi::VulkanDevice::upload(frames.get(), wrap(src, clip, vi, fmt_, n, env).get());
     if (!exchange_) exchange_ = lavfi::TokenExchange::create(dev_, fmt_, width_, height_);
-    FramePtr f = exchange_->from_token(h, frames.get(), env);
+    FramePtr f = exchange_->from_token(h, frames.get(), env.script_environment());
     l.unlock();
     describe(f.get(), src, clip, vi, n, env);
     return f;
@@ -302,8 +324,8 @@ class VulkanReader {
 
 // used: false when the graph reads no video; then only the duration counts
 lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const std::shared_ptr<lavfi::VulkanDevice>& vulkan,
-                              IScriptEnvironment* env) {
-  const VideoInfo vi = clip->GetVideoInfo();
+                              const Env& env) {
+  const VideoInfo vi = clip.GetVideoInfo();
   lavfi::VideoInput in;
   for (const Format& f : kFormats)
     if (vi.IsColorSpace(f.avs)) {
@@ -318,8 +340,8 @@ lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const 
   if (!used) return in;
 
   // a graph wants the colour description before the first frame: the properties of frame 0 count for the clip
-  const PVideoFrame first = clip->GetFrame(0, env);
-  const AVSMap* m = env->getFramePropsRO(first);
+  const PVideoFrame first = clip.GetFrame(0);
+  const AVS_Map* m = avs::api.avs_get_frame_props_ro(env.c(), first.c());
   int64_t v = 0, w = 0;
   if (prop_int(m, "_Matrix", v, env) && v >= 0 && v < AVCOL_SPC_NB) in.matrix = static_cast<AVColorSpace>(v);
   if (prop_int(m, "_ColorRange", v, env)) in.range = v == 0 ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
@@ -336,7 +358,7 @@ lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const 
       const auto& h = *static_cast<Host*>(host);
       if (FramePtr f = h.take(index, n)) return f;
       const int i = static_cast<int>(n);
-      return reader->read(clip->GetFrame(i, h.env), clip, vi, i, h.env);
+      return reader->read(clip.GetFrame(i), clip, vi, i, h.env);
     };
     return in;
   }
@@ -344,13 +366,13 @@ lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const 
     const auto& h = *static_cast<Host*>(host);
     if (FramePtr f = h.take(index, n)) return f;
     const int i = static_cast<int>(n);
-    return to_ffmpeg(clip->GetFrame(i, h.env), clip, vi, fmt, i, h.env);
+    return to_ffmpeg(clip.GetFrame(i), clip, vi, fmt, i, h.env);
   };
   return in;
 }
 
 lavfi::AudioInput audio_input(const PClip& clip) {
-  const VideoInfo vi = clip->GetVideoInfo();
+  const VideoInfo vi = clip.GetVideoInfo();
   lavfi::AudioInput in;
   in.rate = vi.audio_samples_per_second;
   in.channels = vi.AudioChannels();
@@ -359,13 +381,12 @@ lavfi::AudioInput audio_input(const PClip& clip) {
     const unsigned mask = vi.GetChannelMask() & 0x3FFFF;  // the speakers of WAVEFORMATEXTENSIBLE, numbered as in FFmpeg
     if (av_popcount(mask) == in.channels) in.mask = mask;
   }
-  const bool packed24 = vi.SampleType() == SAMPLE_INT24;  // FFmpeg has no such filter format: as 32 bit
+  const bool packed24 = vi.SampleType() == AVS_SAMPLE_INT24;  // FFmpeg has no such filter format: as 32 bit
   in.format = AV_SAMPLE_FMT_S32;
   for (const SampleFormat& f : kSampleFormats)
     if (vi.SampleType() == f.avs) in.format = f.av;
-  in.get = [clip, packed24, channels = in.channels](void* dst, int64_t start, int count, void* host) {
-    IScriptEnvironment* env = static_cast<Host*>(host)->env;
-    clip->GetAudio(dst, start, count, env);
+  in.get = [clip, packed24, channels = in.channels](void* dst, int64_t start, int count, void*) {
+    clip.GetAudio(dst, start, count);
     if (!packed24) return;
     const auto* s = static_cast<const uint8_t*>(dst);
     auto* d = static_cast<uint32_t*>(dst);
@@ -394,7 +415,7 @@ struct AudioStream {
   std::unique_ptr<lavfi::AudioEngine> engine;
   Log log;
 
-  void get(void* buf, int64_t start, int64_t count, IScriptEnvironment* env) {
+  void get(void* buf, int64_t start, int64_t count, const Env& env) {
     lavfi::Trace::Request r{'A', start, Clock::now(), {}, {}, {}, {}};
     r.fetched = r.arrived;
     std::lock_guard<std::mutex> l(m);
@@ -425,7 +446,7 @@ class VideoStream {
   Fields fields;
 
   // Before the first request. A graph that sets the field order is asked for frame 0, which stays in the cache.
-  void set_fields(const Fields& f, IScriptEnvironment* env) {
+  void set_fields(const Fields& f, const Env& env) {
     fields = f;
     if (!f.decided) return;
     try {
@@ -448,9 +469,9 @@ class VideoStream {
   }
   void use_inputs(std::vector<lavfi::Clip> inputs) { inputs_ = std::move(inputs); }  // the engine's, to fetch ahead
 
-  PVideoFrame get(int n, const VideoInfo& vi, IScriptEnvironment* env) {
+  PVideoFrame get(int n, const VideoInfo& vi, const Env& env) {
     lavfi::Trace::Request r{'V', n, Clock::now(), {}, {}, {}, {}};
-    threads_ = std::max(threads_.load(), static_cast<int64_t>(env->GetEnvProperty(AEP_FILTERCHAIN_THREADS)));
+    threads_ = std::max(threads_.load(), static_cast<int64_t>(avs::api.avs_get_env_property(env.c(), AVS_AEP_FILTERCHAIN_THREADS)));
     Turn turn(*this, n);
     const Fetched fetched(*this, turn.wanted, env);
     r.fetched = Clock::now();
@@ -518,7 +539,7 @@ class VideoStream {
   // input frames, there for the engine as long as the request runs
   class Fetched {
    public:
-    Fetched(VideoStream& s, const std::vector<ReadyFrames::Key>& wanted, IScriptEnvironment* env) : s_(s) {
+    Fetched(VideoStream& s, const std::vector<ReadyFrames::Key>& wanted, const Env& env) : s_(s) {
       keys_.reserve(wanted.size());
       try {
         for (const ReadyFrames::Key& k : wanted) {
@@ -542,7 +563,7 @@ class VideoStream {
   };
 
   // only for the one whose turn it is
-  FramePtr run(int64_t n, IScriptEnvironment* env, MvgpuFrame* token) {
+  FramePtr run(int64_t n, const Env& env, MvgpuFrame* token) {
     Host host{env, &ready_};
     engine_->stats = {};
     const AVFrame* f = engine_->get(n, &host);
@@ -573,7 +594,7 @@ class VideoStream {
       Turn turn(s, n, true);  // (mvtools may hold locks of its own here: do not wait for more than needed)
       turn.wait();
       r.locked = Clock::now();
-      s.run(n, static_cast<IScriptEnvironment*>(env), out);
+      s.run(n, Env(env), out);
       r.made = r.done = Clock::now();
       s.log.add(r, s.engine_->stats);
       return 0;
@@ -597,12 +618,77 @@ class VideoStream {
   lavfi::Plan plan_;                  // of the engine, after its last run
 };
 
-class Lavfi : public IClip {
+// A filter for AviSynth. Requests of several threads come at the same time.
+class Filter {
+ public:
+  virtual ~Filter() = default;
+  virtual PVideoFrame GetFrame(int n, const Env& env) = 0;
+  virtual void GetAudio(void* buf, int64_t start, int64_t count, const Env& env) = 0;
+  virtual bool GetParity(int n) const = 0;
+  const VideoInfo& info() const { return vi_; }
+
+  // name: for error messages. f belongs to the clip.
+  static AVS_Value make(std::unique_ptr<Filter> f, const char* name, const Env& env) {
+    AVS_FilterInfo* fi = nullptr;
+    AVS_Clip* c = avs::api.avs_new_c_filter(env.c(), &fi, avs_void, 0);
+    fi->vi = f->vi_;
+    f->name_ = name;
+    fi->user_data = f.release();
+    fi->get_frame = [](AVS_FilterInfo* p, int n) -> AVS_VideoFrame* {
+      const Env e(p->env);
+      Filter& self = of(p);
+      try {
+        return self.GetFrame(n, e).release();
+      } catch (...) {
+        p->error = self.message(e);
+      }
+      // AviSynth+ up to 3.7.5 can lose the error when threads fail at the same time: it must not find a null then
+      return avs::api.avs_new_video_frame_a(e.c(), &p->vi, AVS_FRAME_ALIGN);
+    };
+    fi->get_audio = [](AVS_FilterInfo* p, void* buf, int64_t start, int64_t count) {
+      const Env e(p->env);
+      try {
+        of(p).GetAudio(buf, start, count, e);
+      } catch (...) {
+        p->error = of(p).message(e);
+      }
+      return 0;
+    };
+    fi->get_parity = [](AVS_FilterInfo* p, int n) -> int { return of(p).GetParity(n); };
+    fi->set_cache_hints = [](AVS_FilterInfo*, int hint, int) -> int {
+      return hint == AVS_CACHE_GET_MTMODE ? AVS_MT_NICE_FILTER : 0;
+    };
+    fi->free_filter = [](AVS_FilterInfo* p) { delete &of(p); };
+    AVS_Value v;
+    avs::api.avs_set_to_clip(&v, c);
+    avs::api.avs_release_clip(c);
+    return v;
+  }
+
+ protected:
+  VideoInfo vi_;
+
+ private:
+  static Filter& of(AVS_FilterInfo* p) { return *static_cast<Filter*>(p->user_data); }
+  // the text of the exception that is being handled
+  const char* message(const Env& env) const {
+    try {
+      throw;
+    } catch (const HostError& e) {
+      return env.save(e.message);
+    } catch (const std::exception& e) {
+      return env.save(std::string(name_) + ": " + e.what());
+    }
+  }
+  const char* name_ = "";
+};
+
+class Lavfi : public Filter {
  public:
   // source: the first input clip (or null)
   Lavfi(PClip source, std::shared_ptr<VideoStream> video, std::shared_ptr<AudioStream> audio)
       : source_(std::move(source)), video_(std::move(video)), audio_(std::move(audio)) {
-    if (source_) vi_ = source_->GetVideoInfo();
+    if (source_) vi_ = source_.GetVideoInfo();
     if (video_) {
       const lavfi::VideoEngine& e = video_->engine();
       same_frames_ = source_ && vi_.num_frames == e.frames();
@@ -619,8 +705,8 @@ class Lavfi : public IClip {
       const Fields& f = video_->fields;
       vi_.SetFieldBased(f.single);
       if (f.decided) {
-        vi_.Clear(f.top ? VideoInfo::IT_BFF : VideoInfo::IT_TFF);
-        if (f.top || f.interlaced || f.single) vi_.Set(f.top ? VideoInfo::IT_TFF : VideoInfo::IT_BFF);
+        vi_.Clear(f.top ? AVS_IT_BFF : AVS_IT_TFF);
+        if (f.top || f.interlaced || f.single) vi_.Set(f.top ? AVS_IT_TFF : AVS_IT_BFF);
       }
     }
     if (audio_) {
@@ -635,77 +721,55 @@ class Lavfi : public IClip {
     }
   }
 
-  PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override {
-    if (!video_) return source_->GetFrame(n, env);
-    try {
-      return video_->get(n, vi_, env);
-    } catch (const Error& e) {
-      env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
-    }
-    return nullptr;  // (not reached)
-  }
-  void __stdcall GetAudio(void* buf, int64_t start, int64_t count, IScriptEnvironment* env) override {
-    if (!audio_) {
-      if (source_) source_->GetAudio(buf, start, count, env);
-      return;
-    }
-    try {
+  PVideoFrame GetFrame(int n, const Env& env) override { return video_ ? video_->get(n, vi_, env) : source_.GetFrame(n); }
+  void GetAudio(void* buf, int64_t start, int64_t count, const Env& env) override {
+    if (audio_)
       audio_->get(buf, start, count, env);
-    } catch (const Error& e) {
-      env->ThrowError("Lavfi: %s", env->SaveString(e.what()));
-    }
+    else if (source_)
+      source_.GetAudio(buf, start, count);
   }
-  bool __stdcall GetParity(int n) override {
-    if (!video_) return source_ && source_->GetParity(n);
+  bool GetParity(int n) const override {
+    if (!video_) return source_ && source_.GetParity(n);
     const Fields& f = video_->fields;
-    if (!f.decided && same_frames_) return source_->GetParity(n);
-    const bool first = f.decided ? f.top : source_ && source_->GetParity(0);
+    if (!f.decided && same_frames_) return source_.GetParity(n);
+    const bool first = f.decided ? f.top : source_ && source_.GetParity(0);
     return first != (f.alternate && (n & 1));
   }
-  int __stdcall SetCacheHints(int hint, int) override { return hint == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
-  const VideoInfo& __stdcall GetVideoInfo() override { return vi_; }
 
  private:
   PClip source_;
   std::shared_ptr<VideoStream> video_;
   std::shared_ptr<AudioStream> audio_;
-  VideoInfo vi_{};
   bool same_frames_ = false;
 };
 
 // Sound that is data in PCM, decoded; the picture passes through.
-class Decoded : public IClip {
+class Decoded : public Filter {
  public:
   Decoded(PClip source, int channels)
-      : source_(std::move(source)), vi_(source_->GetVideoInfo()), decoder_(audio_input(source_), channels) {
-    vi_.sample_type = SAMPLE_FLOAT;
+      : source_(std::move(source)), decoder_(audio_input(source_), channels) {
+    vi_ = source_.GetVideoInfo();
+    vi_.sample_type = AVS_SAMPLE_FLOAT;
     vi_.nchannels = channels;
     vi_.SetChannelMask(false, 0);
   }
-  PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override { return source_->GetFrame(n, env); }
-  void __stdcall GetAudio(void* buf, int64_t start, int64_t count, IScriptEnvironment* env) override {
-    try {
-      std::lock_guard<std::mutex> l(m_);
-      Host host{env};
-      decoder_.get(static_cast<float*>(buf), start, count, &host);
-    } catch (const Error& e) {
-      env->ThrowError("LavfiDecodeFromPCM: %s", env->SaveString(e.what()));
-    }
+  PVideoFrame GetFrame(int n, const Env&) override { return source_.GetFrame(n); }
+  void GetAudio(void* buf, int64_t start, int64_t count, const Env& env) override {
+    std::lock_guard<std::mutex> l(m_);
+    Host host{env};
+    decoder_.get(static_cast<float*>(buf), start, count, &host);
   }
-  bool __stdcall GetParity(int n) override { return source_->GetParity(n); }
-  int __stdcall SetCacheHints(int hint, int) override { return hint == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
-  const VideoInfo& __stdcall GetVideoInfo() override { return vi_; }
+  bool GetParity(int n) const override { return source_.GetParity(n); }
 
  private:
   PClip source_;
-  VideoInfo vi_;
   std::mutex m_;
   lavfi::BurstDecoder decoder_;
 };
 
 // on_gpu: the graph's video inputs and outputs are Vulkan frames
-AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu, lavfi::Options opt,
-                const std::shared_ptr<lavfi::Trace>& trace, IScriptEnvironment* env) {
+AVS_Value create(const std::vector<PClip>& clips, const char* graph, bool on_gpu, lavfi::Options opt,
+                const std::shared_ptr<lavfi::Trace>& trace, const Env& env) {
   const auto start_log = [&](auto& stream, const std::string& what) {
     if (trace) stream.log = {trace, trace->add_filter(what)};
   };
@@ -722,7 +786,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
   const std::vector<AVMediaType>& types = shape.outputs;
   std::vector<lavfi::Clip> inputs;
   for (const PClip& c : clips) {
-    const VideoInfo& vi = c->GetVideoInfo();
+    const VideoInfo vi = c.GetVideoInfo();
     lavfi::Clip in;
     if (vi.HasVideo() && vi.num_frames > 0) in.video = video_input(c, inputs.size(), shape.reads_video, vulkan, env);
     if (vi.HasAudio() && vi.num_audio_samples > 0) in.audio = audio_input(c);
@@ -747,7 +811,7 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
       video.back()->use_inputs(inputs);
       if (fields.empty()) {  // (the engine has checked the graph)
         std::vector<bool> single;
-        for (const PClip& c : clips) single.push_back(c->GetVideoInfo().IsFieldBased());
+        for (const PClip& c : clips) single.push_back(c.GetVideoInfo().IsFieldBased());
         fields = lavfi::fields_of(graph, single);
       }
       if (!fields.empty()) video.back()->set_fields(fields[std::min(i, fields.size() - 1)], env);
@@ -773,16 +837,23 @@ AVSValue create(const std::vector<PClip>& clips, const char* graph, bool on_gpu,
   if (types.empty()) throw Error("the graph has no open output");
 
   const auto pick = [](const auto& v, size_t i) { return v.empty() ? nullptr : v.size() == 1 ? v[0] : i < v.size() ? v[i] : nullptr; };
-  std::vector<AVSValue> out;
-  for (size_t i = 0; i < std::max(video.size(), audio.size()); ++i) {
+  const size_t count = std::max(video.size(), audio.size());
+  if (count > 1 && !avs::api.avs_set_to_array) throw Error("a graph with several outputs needs AviSynth+ 3.7.4 or newer");
+  std::vector<AVS_Value> out;
+  for (size_t i = 0; i < count; ++i) {
     const bool lone = (video.size() > 1 && i >= video.size()) || (audio.size() > 1 && i >= audio.size());
-    out.push_back(new Lavfi(clips.empty() || lone ? PClip() : clips[0], pick(video, i), pick(audio, i)));
+    out.push_back(Filter::make(
+        std::make_unique<Lavfi>(clips.empty() || lone ? PClip() : clips[0], pick(video, i), pick(audio, i)), "Lavfi", env));
   }
-  return out.size() == 1 ? out[0] : AVSValue(out.data(), static_cast<int>(out.size()));
+  if (count == 1) return out[0];
+  AVS_Value v;
+  avs::api.avs_set_to_array(&v, out.data(), static_cast<int>(count));  // (copies)
+  for (const AVS_Value& o : out) avs::api.avs_release_value(o);
+  return v;
 }
 
-lavfi::Options options(const AVSValue& frames, const AVSValue& count, const AVSValue& preroll, const AVSValue& cache,
-                       const AVSValue& threads, const AVSValue& duration) {
+lavfi::Options options(const avs::Arg& frames, const avs::Arg& count, const avs::Arg& preroll, const avs::Arg& cache,
+                       const avs::Arg& threads, const avs::Arg& duration) {
   lavfi::Options o;
   if (frames.Defined() && frames.AsInt() <= 0) throw Error("frames must be at least 1");
   o.frames = frames.AsInt(-1);
@@ -800,72 +871,88 @@ lavfi::Options options(const AVSValue& frames, const AVSValue& count, const AVSV
   return o;
 }
 
-std::shared_ptr<lavfi::Trace> log_file(const AVSValue& log) {
+std::shared_ptr<lavfi::Trace> log_file(const avs::Arg& log) {
   const char* everywhere = std::getenv("AVSLAVFI_LOG");  // for scripts that hide their Lavfi calls in functions
   const std::string path = log.AsString(everywhere ? everywhere : "");
   return path.empty() ? nullptr : lavfi::Trace::open(path);
 }
 
-AVSValue __cdecl create_filter(AVSValue args, void* user, IScriptEnvironment* env) {
+// Calls make(args, env); an exception becomes the error of the script. name: in front of the message
+template <class Make>
+AVS_Value guarded(const char* name, AVS_ScriptEnvironment* e, AVS_Value args, Make make) {
+  const Env env(e);
+  try {
+    return make(avs::Arg(args), env);
+  } catch (const HostError& x) {
+    return avs::error(x.message, env);
+  } catch (const std::exception& x) {
+    return avs::error(std::string(name) + ": " + x.what(), env);
+  }
+}
+
+AVS_Value AVSC_CC create_filter(AVS_ScriptEnvironment* e, AVS_Value values, void* user) {
   const bool gpu = user != nullptr;
-  const char* name = gpu ? "LavfiVk" : "Lavfi";
-  try {
-    std::vector<PClip> clips;
-    for (int i = 0; i < args[0].ArraySize(); ++i) clips.push_back(args[0][i].AsClip());
-    lavfi::Options opt = options(args[2], args[3], args[4], args[5], args[6], args[7]);
-    if (gpu && !args[5].Defined()) opt.cache = 6;  // GPU memory
-    return create(clips, args[1].AsString(), gpu, opt, log_file(args[8]), env);
-  } catch (const Error& e) {
-    const char* hint = "";
-    if (!gpu && std::strstr(args[1].AsString(), "_vulkan"))
-      hint = "\n(filters on Vulkan frames: use LavfiVk, or put them between hwupload and hwdownload,format=...)";
-    else if (gpu && std::strstr(e.what(), "Impossible to convert"))
-      hint = "\n(FFmpeg does not convert Vulkan frames by itself: do the clips differ in pixel format, _Matrix or "
-             "_ColorRange? Is a filter in the graph that does not work on Vulkan frames?)";
-    env->ThrowError("%s: %s%s", name, env->SaveString(e.what()), hint);
-  }
-  return AVSValue();  // (not reached)
+  return guarded(gpu ? "LavfiVk" : "Lavfi", e, values, [gpu](const avs::Arg& args, const Env& env) {
+    try {
+      std::vector<PClip> clips;
+      for (int i = 0; i < args[0].size(); ++i) clips.push_back(args[0][i].AsClip(env));
+      lavfi::Options opt = options(args[2], args[3], args[4], args[5], args[6], args[7]);
+      if (gpu && !args[5].Defined()) opt.cache = 6;  // GPU memory
+      return create(clips, args[1].AsString(), gpu, opt, log_file(args[8]), env);
+    } catch (const Error& x) {
+      const char* hint = "";
+      if (!gpu && std::strstr(args[1].AsString(), "_vulkan"))
+        hint = "\n(filters on Vulkan frames: use LavfiVk, or put them between hwupload and hwdownload,format=...)";
+      else if (gpu && std::strstr(x.what(), "Impossible to convert"))
+        hint = "\n(FFmpeg does not convert Vulkan frames by itself: do the clips differ in pixel format, _Matrix or "
+               "_ColorRange? Is a filter in the graph that does not work on Vulkan frames?)";
+      throw Error(std::string(x.what()) + hint);
+    }
+  });
 }
 
-AVSValue __cdecl create_source(AVSValue args, void* user, IScriptEnvironment* env) {
-  try {
-    return create({}, args[0].AsString(), user != nullptr, options(args[1], args[2], AVSValue(), args[3], args[4], args[5]),
-                  log_file(args[6]), env);
-  } catch (const Error& e) {
-    env->ThrowError("%s: %s", user ? "LavfiVkSource" : "LavfiSource", env->SaveString(e.what()));
-  }
-  return AVSValue();  // (not reached)
+AVS_Value AVSC_CC create_source(AVS_ScriptEnvironment* e, AVS_Value values, void* user) {
+  return guarded(user ? "LavfiVkSource" : "LavfiSource", e, values, [user](const avs::Arg& args, const Env& env) {
+    return create({}, args[0].AsString(), user != nullptr,
+                  options(args[1], args[2], avs::Arg(), args[3], args[4], args[5]), log_file(args[6]), env);
+  });
 }
 
-AVSValue __cdecl create_decode(AVSValue args, void*, IScriptEnvironment* env) {
-  try {
-    const PClip clip = args[0].AsClip();
-    if (!clip->GetVideoInfo().HasAudio()) throw Error("the clip has no sound");
-    return new Decoded(clip, args[1].AsInt(8));
-  } catch (const Error& e) {
-    env->ThrowError("LavfiDecodeFromPCM: %s", env->SaveString(e.what()));
-  }
-  return AVSValue();  // (not reached)
+AVS_Value AVSC_CC create_decode(AVS_ScriptEnvironment* e, AVS_Value values, void*) {
+  return guarded("LavfiDecodeFromPCM", e, values, [](const avs::Arg& args, const Env& env) {
+    const PClip clip = args[0].AsClip(env);
+    if (!clip.GetVideoInfo().HasAudio()) throw Error("the clip has no sound");
+    return Filter::make(std::make_unique<Decoded>(clip, args[1].AsInt(8)), "LavfiDecodeFromPCM", env);
+  });
 }
 
-AVSValue __cdecl version(AVSValue, void*, IScriptEnvironment* env) {
+AVS_Value AVSC_CC version(AVS_ScriptEnvironment* e, AVS_Value, void*) {
   const unsigned v = avfilter_version();
-  return env->Sprintf("avslavfi %s, FFmpeg %s, libavfilter %u.%u.%u, %s", PLUGIN_VERSION, av_version_info(), v >> 16,
-                      (v >> 8) & 255, v & 255, avfilter_license());
+  char s[300];
+  std::snprintf(s, sizeof(s), "avslavfi %s, FFmpeg %s, libavfilter %u.%u.%u, %s", PLUGIN_VERSION, av_version_info(), v >> 16,
+                (v >> 8) & 255, v & 255, avfilter_license());
+  return avs::text(s, Env(e));
+}
+
+const char* add_functions(AVS_ScriptEnvironment* e, const void* caller) {
+  if (!avs::api.load(caller) || avs::api.avs_check_version(e, 8)) return "avslavfi needs AviSynth+ 3.6 or newer";
+  static char gpu[] = "gpu";
+  const auto add = avs::api.avs_add_function;
+  add(e, "Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter, nullptr);
+  add(e, "LavfiVk", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter, gpu);
+  add(e, "LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, nullptr);
+  add(e, "LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, gpu);
+  add(e, "LavfiDecodeFromPCM", "c[channels]i", create_decode, nullptr);
+  add(e, "LavfiVersion", "", version, nullptr);
+  return "FFmpeg filter graphs for AviSynth+";
 }
 
 }  // namespace
 
-extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScriptEnvironment* env,
-                                                                           const AVS_Linkage* const vectors) {
-  AVS_linkage = vectors;
-  env->CheckVersion(8);  // frame properties
-  env->AddFunction("Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter, nullptr);
-  env->AddFunction("LavfiVk", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter,
-                   const_cast<char*>("gpu"));
-  env->AddFunction("LavfiSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, nullptr);
-  env->AddFunction("LavfiVkSource", "s[frames]i[count]b[cache]i[threads]i[duration]f[log]s", create_source, const_cast<char*>("gpu"));
-  env->AddFunction("LavfiDecodeFromPCM", "c[channels]i", create_decode, nullptr);
-  env->AddFunction("LavfiVersion", "", version, nullptr);
-  return "FFmpeg filter graphs for AviSynth+";
+// The first name is for AviSynth+ with 64 bit numbers in scripts (3.7.4), the second for older ones.
+extern "C" __declspec(dllexport) const char* AVSC_CC avisynth_c_plugin_init2(AVS_ScriptEnvironment* e) {
+  return add_functions(e, __builtin_return_address(0));
+}
+extern "C" __declspec(dllexport) const char* AVSC_CC avisynth_c_plugin_init(AVS_ScriptEnvironment* e) {
+  return add_functions(e, __builtin_return_address(0));
 }

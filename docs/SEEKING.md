@@ -76,7 +76,8 @@ in `Trim(10000, 0).Lavfi(...)` the filter's clip begins there, and `preroll` can
 **What about scripts that jump while encoding?** `Reverse()`, or parts of a filtered clip in another order, are jumps in the
 finished file. Use the right `preroll`, or -1. `SelectEvery(100)` after the filter is a jump each time as well.
 
-**Does `Prefetch` cause jumps?** No. Its threads ask out of order, but the plugin puts that right.
+**Does `Prefetch` cause jumps?** Normally not: its threads ask out of order, but the plugin puts that right. Only when a script skips many
+frames (`SelectEvery(12)` after the filter) and the PC is overloaded, a request can come so late that it is a jump. `preroll=-1` rules it out.
 
 **Is there an exception to "from start to end is exact"?** One: `LavfiVk` together with mvtools, when the GPU memory runs short. mvtools
 then drops frames and asks for them again, which is a jump for the plugin.

@@ -138,7 +138,7 @@ def bad_input():
         return f
     fixed = []
     s = src()
-    c = core.lavfi.Filter(s.std.ModifyFrame(s, f), "hqdn3d")
+    c = core.lavfi.Filter(s.std.ModifyFrame(s, f), "hqdn3d", preroll=-1)  # (with few threads frame 30 is a jump)
     e = error(lambda: c.get_frame(30), "broken frame")
     fixed.append(1)
     return e or equal([md5(c.get_frame(30))], ref("hqdn3d")[30:31])

@@ -24,6 +24,8 @@ the state of clip and frames. Tests: `field_*`.
 
 ## Prefetch
 
+- Skipped frames on an overloaded PC: `pf_sparse_12` (`SelectEvery(12, 1)`, two filters with a memory) gave wrong frames once in 45 runs
+  on two cores with `Prefetch(24)`. A thread that starts very late asks for the first frame when the others are far ahead.
 Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. Measurements and plan: [PREFETCH.md](PREFETCH.md).
 
 ## Seeking
@@ -38,8 +40,8 @@ Chains overlap since 2026-12-26. Several graphs per filter: measured, put off. M
 
 Windows only so far. To do:
 
-- FFmpeg: ship our own build with private names, as on Windows (`--build-suffix`, or `patchelf` for sonames and needed
-  libraries; found through an rpath of `$ORIGIN`). A library that is loaded already is reused by its soname there too.
+- FFmpeg: static in the plugin, as on Windows (BtbN has `linux64-gpl` images); its symbols must stay hidden (`-Bsymbolic`,
+  `--exclude-libs ALL`).
 - The FFmpeg of the system only as a build option (`FFMPEG_ROOT` / pkg-config), for packages of distributions. Its version
   cannot be guaranteed: pkg-config can ask for a minimum when building, the soname fixes the major version only, and
   filters, Vulkan and GPL parts depend on how the distribution built it. Then: check `avfilter_version()` when loading,
@@ -48,7 +50,7 @@ Windows only so far. To do:
   An import takes the descriptor over. Check whether mvtools' device has `VK_KHR_external_memory_fd`.
 - Finding the mvtools library (`src/gpu/mvtools.cpp`): `mvgpu_helper.hpp` does it with `dlopen` / `dladdr`; `read_mark` still asks
   Windows whether the library is loaded.
-- CMake build without `build.cmd`, `tools/private_dlls.cpp` and the MSVC options; test hosts and paths in `tests`.
+- CMake build without `build.cmd`; test hosts and paths in `tests`. The AviSynth side already uses the C interface and gcc.
 
 ## VapourSynth
 
