@@ -49,8 +49,9 @@ struct HostError {
   std::string message;
 };
 
-// AVS_ScriptEnvironment, which the header does not show. A copy for every call: in AviSynth+ up to 3.7.5 all threads
-// share the one of the filter, with its error text.
+// A copy of AVS_ScriptEnvironment for every call: in AviSynth+ up to 3.7.5 all threads share the one of the filter, with
+// its error text. This relies on a private struct of AviSynth (avs_core/core/avisynth_c.cpp): the IScriptEnvironment* comes
+// first, then the error. mvtools wants that pointer too.
 class Env {
  public:
   explicit Env(const AVS_ScriptEnvironment* e) { std::memcpy(&data_.env, e, sizeof(void*)); }
