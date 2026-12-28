@@ -103,7 +103,7 @@ clip.Lavfi("hwupload,hflip_vulkan,hwdownload,format=yuv420p")               # th
 frames, or normal ones if the graph ends with `hwdownload,format=...`.
 
 - Token frames need mvtools2.dll or cudafilters.dll loaded in the script, from an mvtools whose `mvtools_gpu.dll` has the
-  public GPU interface (`mvgpu_frames.h`) in exactly version 0.2. With another one `LavfiVk` gives an error, unless the
+  public GPU interface (`mvgpu_frames.h`) in exactly version 0.3 (the first: [mvtools 2026-12-28](https://github.com/emcodem/mvtools/releases/tag/gpu-2026-12-28)). With another one `LavfiVk` gives an error, unless the
   graph ends with `hwdownload`. The plugin uses the GPU that mvtools has chosen.
 - Token frames of an mvtools without this interface (such as the release of 2026-12-24), or with another version of it,
   are refused with an error. Use the right mvtools, or put `CudaDownload()` in front.

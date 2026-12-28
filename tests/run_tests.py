@@ -94,8 +94,8 @@ def source(name, graph, n, args=""):
     return None if got and got == md5s(out) else f"{len(got)} frames; {err} {err2}"
 
 
-def error(name, script, text):
-    rc, got, err = avs(name, script)
+def error(name, script, text, env=None):
+    rc, got, err = avs(name, script, env)
     return None if text in err else f"expected '{text}', got: {err.strip() or 'no error'}"
 
 
@@ -685,6 +685,12 @@ CASES.update({
                                env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
     "vk_evicted_rgb": lambda n: vk(n, "hflip_vulkan", 'v = a.CudaUpload().LavfiVk("{g}")\n(v + v.Reverse() + v).LavfiVk("null").CudaDownload()',
                                    "gbrp", env={"MVCUDA_CACHE_MB": "1"}, pick=lambda w: w + w[::-1] + w),
+    # The number of the script environment: ours and mvtools' is the same, whoever is loaded first. A lost frame of another
+    # environment (here: another number) is not made again.
+    "vk_environment": lambda n: prop(n, 'x = mvtools_environment\n' + MV + src("yuv420p") + '.propSet("same", x == mvtools_environment ? 1 : 0)',
+                                     'String(propGetInt("same"))', lambda l: set(l) == {"1"}),
+    "err_vk_environment": lambda n: error(n, MV + src("yuv420p") + '.CudaUpload().LavfiVk("hflip_vulkan")\nv = last\nglobal mvtools_environment = "other"\n'
+                                          '(v + v.Reverse() + v).LavfiVk("null").CudaDownload()', "of another script", {"MVCUDA_CACHE_MB": "1"}),
     # the luma of token frames that have the chroma too
     "vk_luma": lambda n: vk_like(n, src("yuv420p") + '.CudaUpload().ConvertToY8().LavfiVk("hflip_vulkan").CudaDownload()',
                                  src("yuv420p") + '.ConvertToY8().Lavfi("hflip")'),

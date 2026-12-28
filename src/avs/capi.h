@@ -32,7 +32,8 @@ namespace avs {
   F(avs_release_video_frame) F(avs_save_string) F(avs_set_to_clip) F(avs_take_clip)
 // not in every AviSynth+ with frame properties: null then
 #define LAVFI_AVS_NEWER_FUNCTIONS(F) \
-  F(avs_get_channel_mask) F(avs_is_channel_mask_known) F(avs_set_channel_mask) F(avs_set_to_array)
+  F(avs_get_channel_mask) F(avs_get_var_try) F(avs_is_channel_mask_known) F(avs_set_channel_mask) F(avs_set_global_var) \
+  F(avs_set_to_array)
 
 struct Api {
 #define F(name) name##_func name = nullptr;
@@ -60,6 +61,15 @@ class Env {
   void* script_environment() const { return data_.env; }  // the IScriptEnvironment of the C++ interface
   void check() const {
     if (data_.error) throw HostError{data_.error};
+  }
+  // The address of a string variable of the script, 0: there is none. As a number it names the script environment: every
+  // environment has its own string. Not in GetFrame, where the script of another Prefetch can answer.
+  uint64_t address_of(const char* variable) const {
+    AVS_Value v = avs_void;
+    if (!api.avs_get_var_try || !api.avs_get_var_try(c(), variable, &v)) return 0;
+    const uint64_t a = avs_is_string(v) ? reinterpret_cast<uintptr_t>(avs_as_string(v)) : 0;
+    api.avs_release_value(v);
+    return a;
   }
   char* save(const std::string& s) const { return api.avs_save_string(c(), s.c_str(), static_cast<int>(s.size())); }
 

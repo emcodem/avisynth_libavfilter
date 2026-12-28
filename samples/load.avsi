@@ -2,7 +2,7 @@
 global my_file = ""      # your own video, e.g. "D:\clips\test.mp4"; empty: a moving test picture with a tone
 global scope_file = ""   # a video with sound for 10_scope.avs; empty: the test picture
 # only needed by some samples
-global mvtools = ""      # folder of the mvtools plugins, with the public GPU interface 0.2 (see README, Vulkan)
+global mvtools = ""      # folder of the mvtools plugins, with the public GPU interface 0.3 (see README, Vulkan)
 global ffms2 = ""        # ffms2.dll with its path, to read your own videos
 # Your own values can also stand in a file local.avsi next to this one, as the same "global" lines. Git ignores it.
 Exist(ScriptDir() + "local.avsi") ? Import(ScriptDir() + "local.avsi") : NOP()

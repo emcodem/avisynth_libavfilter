@@ -296,15 +296,15 @@ constexpr SampleFormat kSampleFormats[] = {
 // The frames of a clip as Vulkan frames; shared by the outputs of a graph.
 class VulkanReader {
  public:
-  VulkanReader(std::shared_ptr<lavfi::VulkanDevice> dev, AVPixelFormat fmt, int width, int height)
-      : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height),
+  VulkanReader(std::shared_ptr<lavfi::VulkanDevice> dev, AVPixelFormat fmt, int width, int height, uint64_t environment)
+      : dev_(std::move(dev)), fmt_(fmt), width_(width), height_(height), environment_(environment),
         frames(dev_->frames(fmt, width, height).release(), lavfi::BufferUnref()) {}
   FramePtr read(const PVideoFrame& src, const PClip& clip, const VideoInfo& vi, int n, const Env& env) {
     MvgpuFrame h;
     const bool token = is_token(src, vi, h);
     std::unique_lock<std::mutex> l(m_);  // one at a time; other requests can run the graph meanwhile
     if (!token) return lavfi::VulkanDevice::upload(frames.get(), wrap(src, clip, vi, fmt_, n, env).get());
-    if (!exchange_) exchange_ = lavfi::TokenExchange::create(dev_, fmt_, width_, height_);
+    if (!exchange_) exchange_ = lavfi::TokenExchange::create(dev_, fmt_, width_, height_, environment_);
     FramePtr f = exchange_->from_token(h, frames.get(), env.script_environment());
     l.unlock();
     describe(f.get(), src, clip, vi, n, env);
@@ -315,6 +315,7 @@ class VulkanReader {
   std::shared_ptr<lavfi::VulkanDevice> dev_;
   AVPixelFormat fmt_;
   int width_, height_;
+  uint64_t environment_;
   std::mutex m_;
   std::unique_ptr<lavfi::TokenExchange> exchange_;
 
@@ -351,7 +352,7 @@ lavfi::VideoInput video_input(const PClip& clip, size_t index, bool used, const 
   if (vi.IsRGB()) in.matrix = AVCOL_SPC_RGB, in.range = AVCOL_RANGE_JPEG;
 
   if (vulkan && in.format != AV_PIX_FMT_NONE) {
-    auto reader = std::make_shared<VulkanReader>(vulkan, in.format, in.width, in.height);
+    auto reader = std::make_shared<VulkanReader>(vulkan, in.format, in.width, in.height, env.address_of(MVGPU_ENVIRONMENT_VAR));
     in.format = AV_PIX_FMT_VULKAN;
     in.hw_frames = reader->frames;
     in.get = [clip, index, vi, reader](int64_t n, void* host) {
@@ -462,9 +463,9 @@ class VideoStream {
   const lavfi::VideoEngine& engine() const { return *engine_; }
   AVPixelFormat format() const { return exchange_ ? engine_->sw_format() : engine_->format(); }
   // output on the GPU: token frames
-  void share(std::shared_ptr<lavfi::VulkanDevice> dev) {
-    exchange_ = lavfi::TokenExchange::create(std::move(dev), engine_->sw_format(), engine_->width(), engine_->height());
-    producer_ = lavfi::mvtools().producer_create(regenerate, this);
+  void share(std::shared_ptr<lavfi::VulkanDevice> dev, uint64_t environment) {
+    exchange_ = lavfi::TokenExchange::create(std::move(dev), engine_->sw_format(), engine_->width(), engine_->height(), environment);
+    producer_ = lavfi::mvtools().producer_create(regenerate, this, environment);
     if (!producer_) throw Error("mvtools did not accept the filter");
   }
   void use_inputs(std::vector<lavfi::Clip> inputs) { inputs_ = std::move(inputs); }  // the engine's, to fetch ahead
@@ -807,7 +808,7 @@ AVS_Value create(const std::vector<PClip>& clips, const char* graph, bool on_gpu
     if (types[i] == AVMEDIA_TYPE_VIDEO) {
       video.push_back(std::make_shared<VideoStream>(
           std::make_unique<lavfi::VideoEngine>(graph, static_cast<int>(i), inputs, pixel_formats, opt, &host)));
-      if (video.back()->engine().format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan);
+      if (video.back()->engine().format() == AV_PIX_FMT_VULKAN) video.back()->share(vulkan, env.address_of(MVGPU_ENVIRONMENT_VAR));
       video.back()->use_inputs(inputs);
       if (fields.empty()) {  // (the engine has checked the graph)
         std::vector<bool> single;
@@ -936,6 +937,9 @@ AVS_Value AVSC_CC version(AVS_ScriptEnvironment* e, AVS_Value, void*) {
 
 const char* add_functions(AVS_ScriptEnvironment* e, const void* caller) {
   if (!avs::api.load(caller) || avs::api.avs_check_version(e, 8)) return "avslavfi needs AviSynth+ 3.6 or newer";
+  const Env env(e);
+  if (avs::api.avs_set_global_var && !env.address_of(MVGPU_ENVIRONMENT_VAR))  // (mvtools does the same; the first one counts)
+    avs::api.avs_set_global_var(e, MVGPU_ENVIRONMENT_VAR, avs_new_value_string(env.save("mvtools")));
   static char gpu[] = "gpu";
   const auto add = avs::api.avs_add_function;
   add(e, "Lavfi", "c+s[frames]i[count]b[preroll]i[cache]i[threads]i[duration]f[log]s", create_filter, nullptr);

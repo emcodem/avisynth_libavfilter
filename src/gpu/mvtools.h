@@ -25,8 +25,9 @@ bool read_mark(const void* row, size_t bytes, MvgpuFrame& f);
 // One call at a time.
 class TokenExchange {
  public:
+  // environment: MVGPU_ENVIRONMENT_VAR of the script the filter is in
   static std::unique_ptr<TokenExchange> create(std::shared_ptr<VulkanDevice> dev, AVPixelFormat sw_format, int width,
-                                               int height);
+                                               int height, uint64_t environment);
   virtual ~TokenExchange() = default;
   virtual MvgpuFrame to_token(const AVFrame* vulkan_frame, uint64_t producer, int n) = 0;
   // host: for the producer of a frame that has to be made again

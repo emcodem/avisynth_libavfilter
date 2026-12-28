@@ -101,7 +101,8 @@ bool format_of(AVPixelFormat sw, int width, int height, MvgpuFormat& f) {
 
 class Exchange : public TokenExchange {
  public:
-  Exchange(std::shared_ptr<Device> dev, AVPixelFormat sw, int w, int h) : api_(mvtools()), dev_(std::move(dev)) {
+  Exchange(std::shared_ptr<Device> dev, AVPixelFormat sw, int w, int h, uint64_t environment)
+      : api_(mvtools()), dev_(std::move(dev)), environment_(environment) {
     if (!format_of(sw, w, h, fmt_) || !api_.format_ok(&fmt_))
       throw Error(std::string("GPU token frames cannot hold the format ") + av_get_pix_fmt_name(sw) + " in " +
                   std::to_string(w) + "x" + std::to_string(h) + " (only planar ones, not too narrow): convert on the GPU, e.g. "
@@ -153,9 +154,10 @@ class Exchange : public TokenExchange {
     const int rc = mvgpu::run(&api_, r, nullptr, [&](int, MvgpuFrame& f) -> int {  // dropped: its filter makes it again
       if (!f.producer) return MVGPU_E_GONE;
       const MvgpuFrame old = f;
-      const int e = api_.remake(&old, host, &f);
+      const int e = api_.remake(&old, host, environment_, &f);
       return e ? e : fits(f.format) ? 0 : MVGPU_E_ARG;
     });
+    if (rc == MVGPU_E_ENVIRONMENT) throw Error("a GPU token frame of another script is no longer in GPU memory: put CudaDownload() at its end");
     if (rc) throw Error("a GPU token frame could not be read (code " + std::to_string(rc) + ")");
     FramePtr f = VulkanDevice::empty(frames);
     copy_->run(f.get(), planes_, false);
@@ -300,6 +302,7 @@ class Exchange : public TokenExchange {
 
   const MvgpuApi& api_;
   std::shared_ptr<Device> dev_;
+  const uint64_t environment_;
   std::unique_ptr<FrameCopy> copy_;
   MvgpuFormat fmt_{};
   Theirs theirs_;
@@ -314,8 +317,8 @@ class Exchange : public TokenExchange {
 }  // namespace
 
 std::unique_ptr<TokenExchange> TokenExchange::create(std::shared_ptr<VulkanDevice> dev, AVPixelFormat sw_format,
-                                                     int width, int height) {
-  return std::make_unique<Exchange>(std::static_pointer_cast<Device>(std::move(dev)), sw_format, width, height);
+                                                     int width, int height, uint64_t environment) {
+  return std::make_unique<Exchange>(std::static_pointer_cast<Device>(std::move(dev)), sw_format, width, height, environment);
 }
 
 }  // namespace lavfi
