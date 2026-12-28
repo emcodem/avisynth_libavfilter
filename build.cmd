@@ -16,5 +16,8 @@ if not exist deps\gcc\mingw64\bin\g++.exe (
   del deps\gcc\%GCC%
 )
 set PATH=%~dp0deps\gcc\mingw64\bin;%PATH%
+rem this cmake knows no certificates by itself
+set CMAKE_TLS_CAINFO=%~dp0deps\gcc\mingw64\bin\curl-ca-bundle.crt
+set SSL_CERT_FILE=%CMAKE_TLS_CAINFO%
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ %* || exit /b 1
 cmake --build build || exit /b 1
