@@ -172,7 +172,7 @@ the build image of [BtbN](https://github.com/BtbN/FFmpeg-Builds), so all their f
 `python tests\dll_clash.py <folder with another FFmpeg>` checks that another FFmpeg in the same program does not matter.
 
 `python tests\run_tests.py` compares the output with ffmpeg.exe frame by frame. It needs the `ffmpeg.exe` of the same FFmpeg
-(`REF_FFMPEG`, or in `deps\ffmpeg-src\bin`; BtbN has builds of every day), an ffmpeg.exe with AviSynth support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface. `python tests\scrub.py` measures the time per jump.
+(`REF_FFMPEG`, or in `deps\ffmpeg-src\bin`; BtbN has builds of every day), an ffmpeg.exe with AviSynth support in PATH, and for the token frames the folder `MVTOOLS_DIR` with mvtools plugins that have the public GPU interface; these folders can also stand in `tests\local.txt` as lines `NAME=value`. `python tests\scrub.py` measures the time per jump.
 
 ## Licence
 

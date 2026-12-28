@@ -8,3 +8,5 @@ tests/out/
 __pycache__/
 *.ffindex
 LavfiScope_cache_*
+samples/local.avsi
+tests/local.txt

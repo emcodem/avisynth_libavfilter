@@ -1,5 +1,5 @@
 # All filters of FFmpeg that make a picture, in one UHD frame: 8 x 6 tiles of 480 x 360, 25 fps.
-LoadPlugin(ScriptDir() + "..\build\bin\avslavfi.dll")
+LoadPlugin(ScriptDir() + (Exist(ScriptDir() + "..\avslavfi.dll") ? "..\avslavfi.dll" : "..\build\bin\avslavfi.dll"))
 
 movie_file = ""          # a video for the filter "movie", e.g. "D:\clips\test.mp4"; empty: that tile stays black
 global seconds = 60

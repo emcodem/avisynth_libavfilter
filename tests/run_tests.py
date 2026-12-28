@@ -600,8 +600,13 @@ CASES.update({
 
 
 # ---- Vulkan. The token frames need mvtools plugins with the public GPU interface (MVTOOLS_DIR).
-MVT = pathlib.Path(os.environ.get("MVTOOLS_DIR", r"C:\dev\wt_splatvk\build_vk\bin"))
-OLD_MVT = pathlib.Path(r"C:\dev\mvtools\release\mvtools_gpu_qtgmc_2026-12-24\plugins")  # a release without that interface
+# Folders of this PC: environment variables, or lines NAME=value in tests/local.txt (not in git).
+LOCAL = pathlib.Path(__file__).parent / "local.txt"
+for line in LOCAL.read_text(encoding="utf-8").splitlines() if LOCAL.exists() else ():
+    if "=" in line:
+        os.environ.setdefault(*(x.strip() for x in line.split("=", 1)))
+MVT = pathlib.Path(os.environ.get("MVTOOLS_DIR", "no-mvtools"))
+OLD_MVT = pathlib.Path(os.environ.get("OLD_MVTOOLS_DIR", "no-old-mvtools"))  # a release without that interface
 
 
 def load_mvtools(folder):
@@ -718,7 +723,7 @@ if (OLD_MVT / "mvtools2.dll").exists():
                           == ref(n, "yuv420p", "hflip", ONE, "yuv420p") else g[2] or "wrong pictures",
     })
 else:
-    print(f"SKIPPED: the tests with an old mvtools, none in {OLD_MVT}")
+    print(f"SKIPPED: the tests with an old mvtools, none in {OLD_MVT} (set OLD_MVTOOLS_DIR)")
 
 
 try:

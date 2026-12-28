@@ -12,7 +12,7 @@ ap.add_argument("--threads", default="0,4,8")
 ap.add_argument("--repeat", type=int, default=1)
 ap.add_argument("--frames", type=int, default=300)
 ap.add_argument("--gpu", default="true")
-ap.add_argument("--ffms2", default=r"C:\dev\mvtools\release\mvtools_gpu_qtgmc_2026-12-24\plugins\ffms2.dll")
+ap.add_argument("--ffms2", default=os.environ.get("FFMS2_DLL", "ffms2.dll"))
 ap.add_argument("--plugin")
 a = ap.parse_args()
 if a.plugin:
