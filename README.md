@@ -7,54 +7,152 @@ that share their frames on the GPU with mvtools. The same DLL is a [VapourSynth]
 FFmpeg in it and does not touch an FFmpeg that is installed or that your program brings along. Windows, 64 bit; AviSynth+ 3.7.4 or newer,
 or VapourSynth R81 or newer.
 
+## Functions
+
+| AviSynth+ | VapourSynth<br>`core.lavfi.` | What it does |
+|---|---|---|
+| [`Lavfi`](#lavfi) | `Filter` | runs an FFmpeg filter graph on one or several clips, picture and sound |
+| [`LavfiSource`](#lavfisource) | `Source` | makes a clip from a graph without input: test pictures, tones, files |
+| [`LavfiVk`](#lavfivk-and-lavfivksource) | `FilterVk` | like `Lavfi`, for FFmpeg's Vulkan filters: the frames stay on the GPU |
+| [`LavfiVkSource`](#lavfivk-and-lavfivksource) | `SourceVk` | like `LavfiSource`, with the frames on the GPU |
+| [`LavfiDecodeFromPCM`](#lavfidecodefrompcm) | `DecodeFromPCM` | decodes coded sound carried in stereo PCM (IEC 61937, SMPTE ST 337) |
+| [`LavfiVersion`](#lavfiversion) | `Version` | the versions of the plugin and of FFmpeg |
+
+The graph is written as for ffmpeg.exe; FFmpeg's [list of filters](https://ffmpeg.org/ffmpeg-filters.html) describes what can stand in it.
+More: [arguments](#arguments) · [how it behaves](#how-it-behaves) · [jumps, cache and preroll](docs/SEEKING.md) ·
+[working scripts](samples)
+
+## Lavfi
+
+```
+Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)
+```
+
+Only the clips and `graph` are needed. The result is a clip, or an array of clips if the graph has several outputs.
+
 ```
 LoadPlugin("...\avslavfi.dll")
 
-LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)     # no input
 clip.Lavfi("hqdn3d,unsharp")                             # one input
 Lavfi(a, b, "[0:v][1:v]overlay=10:20")                   # several inputs
 clip.Lavfi("loudnorm=I=-23,aresample=48000")             # sound; the picture passes through
 clip.Lavfi("showwaves=s=1280x200:r=25")                  # sound in, picture out
 clip.Lavfi("[0:v]hqdn3d[v];[0:a]volume=0.5[a]")          # both
 r = clip.Lavfi("split[a][b];[a]hflip[c];[b]vflip[d]")    # several outputs: an array, r[0] and r[1]
-
-clip.LavfiVk("bwdif_vulkan=1").CudaDownload()            # Vulkan filters, GPU token frames of mvtools
 ```
 
-| Function | |
-|---|---|
-| `Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)` | |
-| `LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)` | |
-| `LavfiVk(...)`, `LavfiVkSource(...)` | the same arguments; the graph works on Vulkan frames |
-| `LavfiDecodeFromPCM(clip c, int channels)` | decodes data in PCM sound, see below |
-| `LavfiVersion()` | versions of the plugin and of FFmpeg, as a string |
+## LavfiSource
 
-**Inputs.** `[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
+```
+LavfiSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)
+```
+
+`graph` and one of `frames`, `duration` and `count=true` are needed, because a source has no length of its own.
+
+```
+LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)
+LavfiSource("sine=f=1000:r=48000", duration=10)
+```
+
+## LavfiVk and LavfiVkSource
+
+```
+LavfiVk(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)
+LavfiVkSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)
+```
+
+The same as `Lavfi` and `LavfiSource`, but the graph works on Vulkan frames.
+
+```
+clip.LavfiVk("bwdif_vulkan=1").CudaDownload()               # GPU frames of mvtools
+clip.LavfiVk("hflip_vulkan,hwdownload,format=yuv420p")      # without mvtools
+```
+
+What mvtools has to be, formats and limits: [Vulkan](#vulkan).
+
+## LavfiDecodeFromPCM
+
+```
+LavfiDecodeFromPCM(clip c, int channels)
+```
+
+Decodes data bursts (IEC 61937, SMPTE ST 337) in stereo PCM; the picture passes through. `channels` (8) is the number of channels of the
+output, 1 to 64. Nothing has to be set: every burst says by itself
+what it is and whether it has 16, 20 or 24 bit words, in PCM of 16, 24 or 32 bit. The stream may change at any place
+between kinds of bursts and normal PCM.
+
+```
+r = LavfiSource("amovie='D\:/clips/test.mxf':s='a\:2+a\:3'[a][b]", duration=60)    # two mono tracks
+MergeChannels(r[0], r[1]).LavfiDecodeFromPCM(channels=6)
+```
+
+- The sound must arrive unchanged, as integers: no volume, no resampling, no float.
+- The output is float, at the sample rate of the PCM, with `channels` channels; the ones a part does not have are
+  silent. Normal PCM is copied to the first two. The channel order is that of FFmpeg's decoder.
+- A burst sounds from where it is in the PCM. Unknown data and damaged bursts are silent, also the rest of a burst that has
+  lost its start or its end at a cut. A few loud samples can remain there, and a burst whose damage FFmpeg's decoder does
+  not notice can still be noise. The rest is recognised only if a whole burst follows.
+- The source is read along with the requests, about one burst ahead. Jumps are fast and give the same samples as a run
+  from the start.
+- Data types: the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.
+
+## LavfiVersion
+
+`LavfiVersion()` gives a string with the versions of the plugin, FFmpeg and libavfilter, and the licence: `Subtitle(LavfiVersion())`.
+
+## Arguments
+
+| Argument | Default | |
+|---|---|---|
+| `graph` | needed | the filter graph, as for ffmpeg.exe |
+| `frames` | as the first clip | length of the output in frames. Give only one of `frames`, `duration` and `count`, see [Length](#length) |
+| `duration` | as the first clip | length of the output in seconds |
+| `count` | false | true: runs the graph once to its end when the script is opened, to find the length |
+| `preroll` | 0 | frames a filter sees before the wanted one after a jump; -1: all from frame 0. See [Jumps](#jumps) |
+| `cache` | 16, Vulkan 6 | output frames that are kept, at least 1. Sound always keeps 10 s |
+| `threads` | 0 | threads that the filters of one graph may use; 0: as many as the CPU has, at most 16 |
+| `log` | none | a file that gets the time of every request, see [PREFETCH.md](PREFETCH.md) |
+
+## How it behaves
+
+### Inputs and outputs
+
+`[0:v]`, `[0:a]`, `[1:v]`, ... are picture and sound of the clips in order, as in ffmpeg.exe. Open inputs
 without such a label take the remaining clips in order.
 
-**Outputs.** The first video output and the first audio output make the first clip, the second ones the second clip and
+The first video output and the first audio output make the first clip, the second ones the second clip and
 so on. What a graph does not make passes through from the first input clip; a single picture or sound is given to
 every clip. More than one clip comes as an array. Each output runs a graph of its own with the filters it needs, so
 filters that two outputs share run twice.
 
-**Length.** The output has the duration of the first clip, at the frame rate or sample rate the graph reports. If the
+### Length
+
+The output has the duration of the first clip, at the frame rate or sample rate the graph reports. If the
 graph ends earlier, its last frame is repeated, or silence follows; a longer end (`aecho`, `adelay`) is cut. After filters that change the length in other ways (`select`, `trim`, `concat`,
 ...) and for sources it has to be given: `frames=N`, `duration=seconds`, or `count=true`, which runs the graph once to its end when the
 script is opened.
 
-**Jumps.** Playing or encoding from start to end is always exact. After a jump the filters start anew at the wanted frame, as in FFmpeg's
+### Jumps
+
+Playing or encoding from start to end is always exact. After a jump the filters start anew at the wanted frame, as in FFmpeg's
 player, and do not know the frames before. `preroll=N` lets them see N frames first, `preroll=-1` everything from frame 0 (exact, but slow). The
 last `cache` (16) frames and 10 s of sound are kept. **[Jumps, cache and preroll](docs/SEEKING.md)** explains it with a picture and a
 table of useful values.
 
-**Formats.** All AviSynth+ formats except float YUV, and a few 12 / 14 bit formats with alpha. The output keeps the
+### Formats
+
+All AviSynth+ formats except float YUV, and a few 12 / 14 bit formats with alpha. The output keeps the
 format the graph ends with, converted to the nearest AviSynth+ format if there is none.
 
-**Frame properties.** Colour, field order and pixel aspect ratio go in and out (the colour description of frame 0
+### Frame properties
+
+Colour, field order and pixel aspect ratio go in and out (the colour description of frame 0
 counts for the whole clip). The other properties of the source frame are kept. What filters measure comes out as
 string properties: `lavfi.signalstats.YAVG` is `lavfi_signalstats_YAVG`.
 
-**Interlaced video.** `_FieldBased` 1 (bottom field first) or 2 (top field first) counts first. A clip without the
+### Interlaced video
+
+`_FieldBased` 1 (bottom field first) or 2 (top field first) counts first. A clip without the
 property is interlaced if it has a parity (`AssumeTFF()`, `AssumeBFF()`). With `_FieldBased=0`, which most sources set
 for frames not marked as interlaced, the frames stay progressive: `separatefields` follows the parity, but `yadif` and
 `bwdif` assume top field first and `fieldorder` does nothing. For such clips set the property:
@@ -64,32 +162,11 @@ After `separatefields` the clip is field-based, after `weave` or a deinterlacer 
 `setfield`. FFmpeg's `weave` puts the first field on top whatever the clip says: for bottom field first write
 `weave=first_field=bottom`.
 
-**Audio** goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
+### Sound
+
+Sound goes in as 8, 16, 32 bit integer or float (24 bit as 32), comes out as 16, 32 bit, float or 8 bit, with its
 speaker mask. The newest 10 s of the output are kept. A filter can change the sample rate: `loudnorm` gives 192 kHz
 unless `aresample=48000` follows it.
-
-**Measuring.** `log="file"` writes one line per request with the time of each part; [PREFETCH.md](PREFETCH.md) explains it.
-
-## Coded sound in PCM
-
-```
-r = LavfiSource("amovie='D\:/clips/test.mxf':s='a\:2+a\:3'[a][b]", duration=60)    # two mono tracks
-MergeChannels(r[0], r[1]).LavfiDecodeFromPCM(channels=6)
-```
-
-`LavfiDecodeFromPCM` decodes data bursts (IEC 61937, SMPTE ST 337) in stereo PCM. Nothing has to be set: every burst says by itself
-what it is and whether it has 16, 20 or 24 bit words, in PCM of 16, 24 or 32 bit. The stream may change at any place
-between kinds of bursts and normal PCM.
-
-- The sound must arrive unchanged, as integers: no volume, no resampling, no float.
-- The output is float, at the sample rate of the PCM, with `channels` (8) channels; the ones a part does not have are
-  silent. Normal PCM is copied to the first two. The channel order is that of FFmpeg's decoder.
-- A burst sounds from where it is in the PCM. Unknown data and damaged bursts are silent, also the rest of a burst that has
-  lost its start or its end at a cut. A few loud samples can remain there, and a burst whose damage FFmpeg's decoder does
-  not notice can still be noise. The rest is recognised only if a whole burst follows.
-- The source is read along with the requests, about one burst ahead. Jumps are fast and give the same samples as a run
-  from the start.
-- Data types: the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.
 
 ## Vulkan
 
@@ -132,8 +209,15 @@ r = core.lavfi.Filter(clip, "[0:v]hqdn3d[v];[0:a]volume=0.5[a]", audio=sound)   
 core.lavfi.FilterVk(clip.std.GPUUpload(), "bwdif_vulkan=1").std.GPUDownload()   # Vulkan filters on GPU frames, R82
 ```
 
-Tested with R81 and R82. Arguments, seeking and length are as described above; `Filter` is `Lavfi`, `Source` is `LavfiSource`,
-`Version` is `LavfiVersion`. `FilterVk` and `SourceVk` take the same arguments; the default of `cache` is 6.
+| Function | Is |
+|---|---|
+| `Filter(clips, graph, preroll, frames, count, cache, threads, duration, log, audio)` | [`Lavfi`](#lavfi) |
+| `Source(graph, frames, count, cache, threads, duration, log)` | [`LavfiSource`](#lavfisource) |
+| `FilterVk(...)`, `SourceVk(...)` | [`LavfiVk`, `LavfiVkSource`](#lavfivk-and-lavfivksource), the same arguments as `Filter` and `Source` |
+| `DecodeFromPCM(audio, channels)` | [`LavfiDecodeFromPCM`](#lavfidecodefrompcm) |
+| `Version()` | [`LavfiVersion`](#lavfiversion) |
+
+Tested with R81 and R82. The [arguments](#arguments), jumps and length are as described above. What is different:
 
 - **Sound** has nodes of its own in VapourSynth. `audio` takes one or several: `audio[i]` is `[i:a]` in the graph. Without
   pictures `clips` can be left out. A graph that gives picture and sound returns a dict with `clip` and `audio`, otherwise the

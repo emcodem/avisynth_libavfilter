@@ -5,7 +5,7 @@ Goal: scripts with `Lavfi` use the whole machine under `Prefetch(n)`, with the s
 ## How it works
 
 - An engine (`src/core/engine.h`) runs one FFmpeg graph, forwards only, one call at a time. The last `cache` output frames
-  are kept (16, `LavfiVk` 6). A request for an older one makes a new graph that starts at the wanted frame (README, Seeking). So
+  are kept (16, `LavfiVk` 6). A request for an older one makes a new graph that starts at the wanted frame ([docs/SEEKING.md](docs/SEEKING.md)). So
   no request that is only out of order may look like a jump: that would be a cold start in the middle of an encode.
 - Therefore input is fetched ahead only as far as there are threads (`Plan::wanted`): the filter before surely keeps that much.
   VapourSynth does not put requests in order; there the engine knows the open ones (`VideoEngine::expect`).
