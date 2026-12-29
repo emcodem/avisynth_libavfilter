@@ -20,7 +20,7 @@ or VapourSynth R81 or newer.
 
 The graph is written as for ffmpeg.exe; FFmpeg's [list of filters](https://ffmpeg.org/ffmpeg-filters.html) describes what can stand in it.
 More: [arguments](#arguments) · [how it behaves](#how-it-behaves) · [jumps, cache and preroll](docs/SEEKING.md) ·
-[working scripts](samples)
+[samples](#samples)
 
 ## Lavfi
 
@@ -250,6 +250,32 @@ Tested with R81 and R82. The [arguments](#arguments), jumps and length are as de
   one graph.
 
 `<python with VapourSynth> tests\vs_tests.py` compares it with ffmpeg.exe.
+
+## Samples
+
+The scripts in [samples](samples) are in the zip of each release too and run from there: unpack it and open one in an editor with
+preview such as AvsPmod. They make their own test picture and tone.
+
+| Sample | Shows | Needs also |
+|---|---|---|
+| [01_video.avs](samples/01_video.avs) | CPU video filters (blur, colour, sharpening) next to the source |  |
+| [02_seeking.avs](samples/02_seeking.avs) | what `preroll` does after a jump: a loudness meter with 0, 75 and -1 |  |
+| [03_several_inputs.avs](samples/03_several_inputs.avs) | two clips into one graph: a moving picture in picture |  |
+| [04_several_outputs.avs](samples/04_several_outputs.avs) | one graph with two outputs, which come as an array |  |
+| [05_audio.avs](samples/05_audio.avs) | sound filters, and sound drawn as a waveform |  |
+| [06_measure.avs](samples/06_measure.avs) | what a filter measures (`signalstats`) as frame properties |  |
+| [07_vulkan.avs](samples/07_vulkan.avs) | Vulkan filters on normal frames, without mvtools | GPU with Vulkan |
+| [08_vulkan_mvtools.avs](samples/08_vulkan_mvtools.avs) | mvtools denoising between FFmpeg's Vulkan filters, all on the GPU | mvtools |
+| [09_vulkan_deinterlace.avs](samples/09_vulkan_deinterlace.avs) | deinterlacing on the GPU to double frame rate, `bwdif_vulkan` | mvtools |
+| [10_scope.avs](samples/10_scope.avs) | a screen for checking video and sound: waveform, vectorscope, meters, Lissajous. The function behind it, `LavfiScope`, is in [LavfiScope.avsi](samples/LavfiScope.avsi), for your own scripts too | GPU with Vulkan, or `gpu=false` |
+| [11_several_graphs.avs](samples/11_several_graphs.avs) | one slow filter faster on several cores: four graphs with `Prefetch` |  |
+| [12_all_generators.avs](samples/12_all_generators.avs) | all FFmpeg filters that make a picture, as tiles in one UHD frame |  |
+| [13_vapoursynth.vpy](samples/13_vapoursynth.vpy) | CPU filters in VapourSynth, with one and two inputs | VapourSynth |
+| [14_vapoursynth_gpu.vpy](samples/14_vapoursynth_gpu.vpy) | Vulkan filters on VapourSynth's GPU frames, together with its own GPU blur | VapourSynth R82, GPU with Vulkan |
+
+[load.avsi](samples/load.avsi) loads the plugins for the AviSynth samples (12 loads the plugin itself). There you can set a video of your own instead of the test
+picture (`my_file`, for sample 10 `scope_file`; needs FFMS2 in `ffms2`) and the folder of the mvtools plugins (`mvtools`), which samples 08 and 09 need;
+which mvtools: [Vulkan](#vulkan).
 
 ## Build and test
 
