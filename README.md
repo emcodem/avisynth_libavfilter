@@ -28,7 +28,7 @@ More: [arguments](#arguments) · [how it behaves](#how-it-behaves) · [jumps, ca
 Lavfi(clip c, ..., string graph, int frames, bool count, int preroll, int cache, int threads, float duration, string log)
 ```
 
-Only the clips and `graph` are needed. The result is a clip, or an array of clips if the graph has several outputs.
+Only the clips and `graph` are needed; all [arguments](#arguments) are explained below. The result is a clip, or an array of clips if the graph has several outputs.
 
 ```
 LoadPlugin("...\avslavfi.dll")
@@ -48,6 +48,7 @@ LavfiSource(string graph, int frames, bool count, int cache, int threads, float 
 ```
 
 `graph` and one of `frames`, `duration` and `count=true` are needed, because a source has no length of its own.
+All [arguments](#arguments) are explained below.
 
 ```
 LavfiSource("testsrc2=s=1920x1080:r=25", frames=500)
@@ -61,7 +62,8 @@ LavfiVk(clip c, ..., string graph, int frames, bool count, int preroll, int cach
 LavfiVkSource(string graph, int frames, bool count, int cache, int threads, float duration, string log)
 ```
 
-The same as `Lavfi` and `LavfiSource`, but the graph works on Vulkan frames.
+The same as `Lavfi` and `LavfiSource`, but the graph works on Vulkan frames. The [arguments](#arguments) are the same too, only
+`cache` is 6 by default.
 
 ```
 clip.LavfiVk("bwdif_vulkan=1").CudaDownload()               # GPU frames of mvtools
@@ -217,7 +219,7 @@ core.lavfi.FilterVk(clip.std.GPUUpload(), "bwdif_vulkan=1").std.GPUDownload()   
 |---|---|
 | `Filter(clips, graph, preroll, frames, count, cache, threads, duration, log, audio)` | [`Lavfi`](#lavfi) |
 | `Source(graph, frames, count, cache, threads, duration, log)` | [`LavfiSource`](#lavfisource) |
-| `FilterVk(...)`, `SourceVk(...)` | [`LavfiVk`, `LavfiVkSource`](#lavfivk-and-lavfivksource), the same arguments as `Filter` and `Source` |
+| `FilterVk(...)`, `SourceVk(...)` | [`LavfiVk`, `LavfiVkSource`](#lavfivk-and-lavfivksource), the same [arguments](#arguments) as `Filter` and `Source` |
 | `DecodeFromPCM(audio, channels)` | [`LavfiDecodeFromPCM`](#lavfidecodefrompcm) |
 | `Version()` | [`LavfiVersion`](#lavfiversion) |
 
