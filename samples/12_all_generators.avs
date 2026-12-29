@@ -49,7 +49,7 @@ StackVertical(
 \   Still("color_vulkan", "color_vulkan=c=teal:s=480x332:r=25:format=yuv420p,hwdownload,format=yuv420p")),
 \ StackHorizontal(
 \   Still("nullsrc (undefined contents)", "nullsrc=s=480x332:r=25"),
-\   Src("zoneplate", "zoneplate=s=480x332:r=25:kx2=300:ky2=300:kt=5"),
+\   Src("zoneplate", "zoneplate=s=480x332:r=25:kx2=300:ky2=300:kt=5,format=gray"),
 \   Src("cellauto", "cellauto=s=480x332:r=25:rule=110"),
 \   Src("gradients", "gradients=s=480x332:r=25:speed=0.05:seed=1"),
 \   Src("life", "life=s=240x166:r=25:mold=10:life_color=lime:death_color=blue:mold_color=navy:seed=1"),
