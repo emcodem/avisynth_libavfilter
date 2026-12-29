@@ -102,16 +102,20 @@ MergeChannels(r[0], r[1]).LavfiDecodeFromPCM(channels=6)
 
 ## Arguments
 
-| Argument | Default | |
-|---|---|---|
-| `graph` | needed | the filter graph, as for ffmpeg.exe |
-| `frames` | as the first clip | length of the output in frames. Give only one of `frames`, `duration` and `count`, see [Length](#length) |
-| `duration` | as the first clip | length of the output in seconds |
-| `count` | false | true: runs the graph once to its end when the script is opened, to find the length |
-| `preroll` | 0 | frames a filter sees before the wanted one after a jump; -1: all from frame 0. See [Jumps](#jumps) |
-| `cache` | 16, Vulkan 6 | output frames that are kept, at least 1. Sound always keeps 10 s |
-| `threads` | 0 | threads that the filters of one graph may use; 0: as many as the CPU has, at most 16 |
-| `log` | none | a file that gets the time of every request, see [PREFETCH.md](PREFETCH.md) |
+These are the arguments of the four functions that run a graph: `Lavfi`, `LavfiVk`, `LavfiSource` and `LavfiVkSource` (in VapourSynth `Filter`,
+`FilterVk`, `Source` and `SourceVk`). `LavfiDecodeFromPCM` has only [`channels`](#lavfidecodefrompcm), `LavfiVersion` has none.
+
+| Argument | Functions | Default | Meaning |
+|---|---|---|---|
+| clips | `Lavfi`, `LavfiVk` | needed | one or several input clips, in front of `graph` |
+| `graph` | all four | needed | the filter graph, as for ffmpeg.exe |
+| `frames` | all four | as the first clip; sources have none | length of the output in frames. Give only one of `frames`, `duration` and `count`, see [Length](#length) |
+| `duration` | all four | as the first clip; sources have none | length of the output in seconds |
+| `count` | all four | false | true: runs the graph once to its end when the script is opened, to find the length. Sources need one of these three |
+| `preroll` | `Lavfi`, `LavfiVk` | 0 | frames a filter sees before the wanted one after a jump; -1: all from frame 0. See [Jumps](#jumps) |
+| `cache` | all four | 16; 6 for `LavfiVk`, `LavfiVkSource` | output frames that are kept, at least 1. Sound always keeps 10 s |
+| `threads` | all four | 0 | threads that the filters of one graph may use; 0: as many as the CPU has, at most 16 |
+| `log` | all four | none | a file that gets the time of every request, see [PREFETCH.md](PREFETCH.md) |
 
 ## How it behaves
 
