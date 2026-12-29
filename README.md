@@ -96,7 +96,7 @@ MergeChannels(r[0], r[1]).LavfiDecodeFromPCM(channels=6)
   not notice can still be noise. The rest is recognised only if a whole burst follows.
 - The source is read along with the requests, about one burst ahead. Jumps are fast and give the same samples as a run
   from the start.
-- Data types: the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.
+- Data types: Dolby E, AC-3, E-AC-3, DTS, AAC, MPEG-1/2 audio (MP1, MP2, MP3). They stand in the table at the top of `src/core/decode.cpp`. A new one is a line there if FFmpeg has a decoder.
 
 ## LavfiVersion
 
